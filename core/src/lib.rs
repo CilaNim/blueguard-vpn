@@ -1,11 +1,11 @@
 pub mod checker;
 pub mod db;
 pub mod fetcher;
+#[cfg(target_os = "android")]
+pub mod jni_bridge;
 pub mod metrics;
 pub mod models;
 pub mod tunnel;
-#[cfg(target_os = "android")]
-pub mod jni_bridge;
 
 use std::path::Path;
 use std::sync::Arc;

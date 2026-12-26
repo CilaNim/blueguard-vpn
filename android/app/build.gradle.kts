@@ -25,12 +25,30 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val storePath = System.getenv("BLUEGUARD_KEYSTORE_PATH")
+            if (!storePath.isNullOrBlank()) {
+                storeFile = file(storePath)
+                storePassword = System.getenv("BLUEGUARD_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("BLUEGUARD_KEY_ALIAS")
+                keyPassword = System.getenv("BLUEGUARD_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
             isDebuggable = true
         }
         release {
+            val hasCustomKeystore = !System.getenv("BLUEGUARD_KEYSTORE_PATH").isNullOrBlank()
+            signingConfig = if (hasCustomKeystore) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

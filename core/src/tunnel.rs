@@ -122,7 +122,9 @@ pub fn parse_wireguard_config(raw: &str) -> Result<WireGuardConfig, CoreError> {
                         .parse::<u16>()
                         .map_err(|err| CoreError::Parse(format!("invalid MTU '{val}': {err}")))?;
                     if parsed < 576 {
-                        return Err(CoreError::Parse(format!("MTU {parsed} is below minimum 576")));
+                        return Err(CoreError::Parse(format!(
+                            "MTU {parsed} is below minimum 576"
+                        )));
                     }
                     mtu = parsed;
                 }
@@ -149,12 +151,12 @@ pub fn parse_wireguard_config(raw: &str) -> Result<WireGuardConfig, CoreError> {
         }
     }
 
-    let private_key =
-        private_key.ok_or_else(|| CoreError::Parse("WireGuard [Interface] missing PrivateKey".to_string()))?;
-    let peer_public_key =
-        peer_public_key.ok_or_else(|| CoreError::Parse("WireGuard [Peer] missing PublicKey".to_string()))?;
-    let endpoint =
-        endpoint.ok_or_else(|| CoreError::Parse("WireGuard [Peer] missing Endpoint".to_string()))?;
+    let private_key = private_key
+        .ok_or_else(|| CoreError::Parse("WireGuard [Interface] missing PrivateKey".to_string()))?;
+    let peer_public_key = peer_public_key
+        .ok_or_else(|| CoreError::Parse("WireGuard [Peer] missing PublicKey".to_string()))?;
+    let endpoint = endpoint
+        .ok_or_else(|| CoreError::Parse("WireGuard [Peer] missing Endpoint".to_string()))?;
 
     if allowed_ips.is_empty() {
         allowed_ips.push("0.0.0.0/0".to_string());
@@ -290,7 +292,9 @@ impl TunDevice {
         let session = Arc::new(
             adapter
                 .start_session(wintun::MAX_RING_CAPACITY)
-                .map_err(|err| CoreError::Tunnel(format!("failed to start Wintun session: {err}")))?,
+                .map_err(|err| {
+                    CoreError::Tunnel(format!("failed to start Wintun session: {err}"))
+                })?,
         );
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
@@ -815,7 +819,8 @@ impl ShadowsocksTransport {
             .unwrap_or(without_scheme);
 
         if let Some((userinfo, hostport)) = without_fragment.split_once('@') {
-            let decoded_userinfo = decode_b64_flexible(userinfo).unwrap_or_else(|| userinfo.to_string());
+            let decoded_userinfo =
+                decode_b64_flexible(userinfo).unwrap_or_else(|| userinfo.to_string());
             let (method, password) = decoded_userinfo
                 .split_once(':')
                 .ok_or_else(|| CoreError::Parse("Shadowsocks userinfo missing ':'".to_string()))?;
@@ -830,12 +835,12 @@ impl ShadowsocksTransport {
             let decoded = decode_b64_flexible(without_fragment).ok_or_else(|| {
                 CoreError::Parse("invalid legacy base64 Shadowsocks URI".to_string())
             })?;
-            let (creds, hostport) = decoded
-                .split_once('@')
-                .ok_or_else(|| CoreError::Parse("legacy Shadowsocks URI missing '@'".to_string()))?;
-            let (method, password) = creds
-                .split_once(':')
-                .ok_or_else(|| CoreError::Parse("legacy Shadowsocks URI missing ':'".to_string()))?;
+            let (creds, hostport) = decoded.split_once('@').ok_or_else(|| {
+                CoreError::Parse("legacy Shadowsocks URI missing '@'".to_string())
+            })?;
+            let (method, password) = creds.split_once(':').ok_or_else(|| {
+                CoreError::Parse("legacy Shadowsocks URI missing ':'".to_string())
+            })?;
             let (host, port) = split_host_port(hostport)?;
             Ok(Self {
                 method: method.to_string(),
@@ -1084,7 +1089,10 @@ impl OpenVpnTransport {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             };
             let udp = UdpSocket::bind(bind_addr).await.map_err(CoreError::Io)?;
-            let sent = udp.send_to(&init_pkt, peer_addr).await.map_err(CoreError::Io)?;
+            let sent = udp
+                .send_to(&init_pkt, peer_addr)
+                .await
+                .map_err(CoreError::Io)?;
             metrics.add_tx(sent as u64);
 
             let handle = tokio::spawn(async move {
@@ -1297,9 +1305,7 @@ impl KillSwitchGuard {
                 .spawn()
                 .map_err(|err| CoreError::Tunnel(format!("nft invocation failed: {err}")))?;
             if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(ruleset.as_bytes())
-                    .map_err(CoreError::Io)?;
+                stdin.write_all(ruleset.as_bytes()).map_err(CoreError::Io)?;
             }
             let status = child.wait().map_err(CoreError::Io)?;
             if !status.success() {
@@ -1382,13 +1388,16 @@ impl DnsGuard {
     pub fn validate_endpoint(endpoint: &str, protocol: DnsProtocol) -> Result<(), CoreError> {
         let trimmed = endpoint.trim();
         if trimmed.is_empty() {
-            return Err(CoreError::Parse("DNS endpoint must not be empty".to_string()));
+            return Err(CoreError::Parse(
+                "DNS endpoint must not be empty".to_string(),
+            ));
         }
 
         match protocol {
             DnsProtocol::DoH => {
-                let parsed = Url::parse(trimmed)
-                    .map_err(|err| CoreError::Parse(format!("invalid DoH URL '{trimmed}': {err}")))?;
+                let parsed = Url::parse(trimmed).map_err(|err| {
+                    CoreError::Parse(format!("invalid DoH URL '{trimmed}': {err}"))
+                })?;
                 if parsed.scheme() != "https" {
                     return Err(CoreError::Parse(format!(
                         "DoH endpoint must use https:// scheme: '{trimmed}'"
@@ -1402,9 +1411,7 @@ impl DnsGuard {
                 Ok(())
             }
             DnsProtocol::DoT => {
-                let stripped = trimmed
-                    .strip_prefix("tls://")
-                    .unwrap_or(trimmed);
+                let stripped = trimmed.strip_prefix("tls://").unwrap_or(trimmed);
                 if stripped.contains('/') || stripped.contains(' ') {
                     return Err(CoreError::Parse(format!(
                         "invalid DoT endpoint '{trimmed}'"
@@ -1471,12 +1478,16 @@ impl DnsGuard {
 
     pub async fn query_dot(endpoint: &str, dns_wire_query: &[u8]) -> Result<Vec<u8>, CoreError> {
         Self::validate_endpoint(endpoint, DnsProtocol::DoT)?;
-        let stripped = endpoint.trim().strip_prefix("tls://").unwrap_or(endpoint.trim());
-        let target = if stripped.contains(':') && (!stripped.starts_with('[') || stripped.contains("]:")) {
-            stripped.to_string()
-        } else {
-            format!("{stripped}:853")
-        };
+        let stripped = endpoint
+            .trim()
+            .strip_prefix("tls://")
+            .unwrap_or(endpoint.trim());
+        let target =
+            if stripped.contains(':') && (!stripped.starts_with('[') || stripped.contains("]:")) {
+                stripped.to_string()
+            } else {
+                format!("{stripped}:853")
+            };
 
         let mut stream = tokio::time::timeout(
             Duration::from_secs(IP_CHECK_TIMEOUT_SECS),
@@ -1542,7 +1553,12 @@ impl SplitTunnelFilter {
         let excluded_domains = settings
             .split_excluded_domains
             .iter()
-            .map(|d| d.trim().trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase())
+            .map(|d| {
+                d.trim()
+                    .trim_start_matches('.')
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase()
+            })
             .filter(|d| !d.is_empty())
             .collect();
 
@@ -1794,7 +1810,11 @@ impl TunnelManager {
         let handle_result: Result<JoinHandle<()>, CoreError> = match backend {
             TransportBackend::WireGuard(cfg) => {
                 #[cfg(target_os = "android")]
-                let tun_fd_for_open = if dry_run { None } else { android_fd_guard.take() };
+                let tun_fd_for_open = if dry_run {
+                    None
+                } else {
+                    android_fd_guard.take()
+                };
                 #[cfg(not(target_os = "android"))]
                 let tun_fd_for_open = android_tun_fd;
 
@@ -2058,7 +2078,10 @@ mod tests {
         assert_eq!(addons_len, 2 + "xtls-rprx-vision".len());
         let after_addons = 18 + addons_len;
         assert_eq!(hdr[after_addons], 0x01); // TCP
-        assert_eq!(&hdr[after_addons + 1..after_addons + 3], &443u16.to_be_bytes());
+        assert_eq!(
+            &hdr[after_addons + 1..after_addons + 3],
+            &443u16.to_be_bytes()
+        );
         assert_eq!(hdr[after_addons + 3], 0x01); // IPv4
         assert_eq!(&hdr[after_addons + 4..after_addons + 8], &[1, 1, 1, 1]);
     }
@@ -2080,7 +2103,9 @@ mod tests {
         assert_eq!(ss2.host, "203.0.113.9");
         assert_eq!(ss2.port, 9000);
 
-        let ovpn = OpenVpnTransport::parse_ovpn("client\nproto tcp-client\nremote 192.0.2.55 443\n").unwrap();
+        let ovpn =
+            OpenVpnTransport::parse_ovpn("client\nproto tcp-client\nremote 192.0.2.55 443\n")
+                .unwrap();
         assert_eq!(ovpn.host, "192.0.2.55");
         assert_eq!(ovpn.port, 443);
         assert!(ovpn.use_tcp);

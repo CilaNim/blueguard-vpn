@@ -173,13 +173,31 @@ mod tests {
 
     #[test]
     fn protocol_serde_and_lossy_parse() {
-        assert_eq!(serde_json::to_string(&ProtocolKind::WireGuard).unwrap(), "\"WG\"");
-        assert_eq!(serde_json::to_string(&ProtocolKind::Vless).unwrap(), "\"VLESS\"");
-        assert_eq!(serde_json::to_string(&ProtocolKind::Shadowsocks).unwrap(), "\"SS\"");
-        assert_eq!(serde_json::to_string(&ProtocolKind::OpenVpn).unwrap(), "\"OVPN\"");
+        assert_eq!(
+            serde_json::to_string(&ProtocolKind::WireGuard).unwrap(),
+            "\"WG\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProtocolKind::Vless).unwrap(),
+            "\"VLESS\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProtocolKind::Shadowsocks).unwrap(),
+            "\"SS\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ProtocolKind::OpenVpn).unwrap(),
+            "\"OVPN\""
+        );
 
-        assert_eq!(ProtocolKind::from_str_lossy("wireguard"), Some(ProtocolKind::WireGuard));
-        assert_eq!(ProtocolKind::from_str_lossy(" SS "), Some(ProtocolKind::Shadowsocks));
+        assert_eq!(
+            ProtocolKind::from_str_lossy("wireguard"),
+            Some(ProtocolKind::WireGuard)
+        );
+        assert_eq!(
+            ProtocolKind::from_str_lossy(" SS "),
+            Some(ProtocolKind::Shadowsocks)
+        );
         assert_eq!(ProtocolKind::from_str_lossy("unknown"), None);
     }
 

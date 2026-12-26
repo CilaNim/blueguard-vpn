@@ -89,7 +89,9 @@ impl NodeChecker {
                 };
 
                 let rtt = match node.protocol {
-                    ProtocolKind::WireGuard => probe_wireguard_udp(&node.host, node.port, udp_to).await,
+                    ProtocolKind::WireGuard => {
+                        probe_wireguard_udp(&node.host, node.port, udp_to).await
+                    }
                     ProtocolKind::OpenVpn if node.city.eq_ignore_ascii_case("UDP") => {
                         probe_udp_reachable(&node.host, node.port, udp_to).await
                     }
@@ -144,7 +146,11 @@ pub async fn probe_tcp_rtt(host: &str, port: u16, limit: Duration) -> Option<u32
 /// as unreachable and fall back to a bounded soft reachability estimate when silent.
 pub async fn probe_wireguard_udp(host: &str, port: u16, limit: Duration) -> Option<u32> {
     let target = format_target(host, port);
-    let bind_addr = if host.contains(':') { "[::]:0" } else { "0.0.0.0:0" };
+    let bind_addr = if host.contains(':') {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
 
     let socket = UdpSocket::bind(bind_addr).await.ok()?;
     timeout(limit, socket.connect(&target)).await.ok()?.ok()?;
@@ -167,7 +173,11 @@ pub async fn probe_wireguard_udp(host: &str, port: u16, limit: Duration) -> Opti
 
 async fn probe_udp_reachable(host: &str, port: u16, limit: Duration) -> Option<u32> {
     let target = format_target(host, port);
-    let bind_addr = if host.contains(':') { "[::]:0" } else { "0.0.0.0:0" };
+    let bind_addr = if host.contains(':') {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
 
     let socket = UdpSocket::bind(bind_addr).await.ok()?;
     timeout(limit, socket.connect(&target)).await.ok()?.ok()?;
@@ -223,15 +233,14 @@ async fn send_progress(
     } else {
         ((checked.saturating_mul(100)) / total).min(100) as u8
     };
-    let _ = sender
-        .try_send(RefreshProgress {
-            stage: stage.to_string(),
-            fetched,
-            checked,
-            alive,
-            total,
-            percent,
-        });
+    let _ = sender.try_send(RefreshProgress {
+        stage: stage.to_string(),
+        fetched,
+        checked,
+        alive,
+        total,
+        percent,
+    });
 }
 
 #[cfg(test)]

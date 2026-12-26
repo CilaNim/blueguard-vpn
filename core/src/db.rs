@@ -237,7 +237,7 @@ impl Database {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(escape_like_pattern);
-        let proto_filter = protocol.map(ProtocolKind::as_str);
+        let proto_filter = protocol.as_ref().map(ProtocolKind::as_str);
 
         let mut stmt = conn
             .prepare_cached(
@@ -327,11 +327,9 @@ impl Database {
     pub fn get_settings(&self) -> Result<AppSettings, CoreError> {
         let conn = self.lock_conn();
         let raw_json: Option<String> = conn
-            .query_row(
-                "SELECT json FROM settings WHERE id = 1",
-                [],
-                |row| row.get(0),
-            )
+            .query_row("SELECT json FROM settings WHERE id = 1", [], |row| {
+                row.get(0)
+            })
             .optional()
             .map_err(db_err)?;
 
@@ -545,7 +543,14 @@ mod tests {
     #[test]
     fn upsert_preserves_favorite_flag() {
         let db = Database::open(Path::new(":memory:")).unwrap();
-        let s1 = sample_server("node-1", "Frankfurt 1", "DE", ProtocolKind::WireGuard, Some(40), false);
+        let s1 = sample_server(
+            "node-1",
+            "Frankfurt 1",
+            "DE",
+            ProtocolKind::WireGuard,
+            Some(40),
+            false,
+        );
         db.upsert_servers(&[s1]).unwrap();
 
         let fav = db.toggle_favorite("node-1").unwrap();
@@ -570,10 +575,38 @@ mod tests {
     #[test]
     fn list_servers_filters_and_orders_correctly() {
         let db = Database::open(Path::new(":memory:")).unwrap();
-        let s_nl = sample_server("nl-1", "Amsterdam WG", "NL", ProtocolKind::WireGuard, Some(30), false);
-        let s_de = sample_server("de-1", "Berlin VLESS", "DE", ProtocolKind::Vless, Some(80), false);
-        let s_jp = sample_server("jp-1", "Tokyo WG", "JP", ProtocolKind::WireGuard, Some(150), false);
-        let s_none = sample_server("de-2", "Munich SS", "DE", ProtocolKind::Shadowsocks, None, false);
+        let s_nl = sample_server(
+            "nl-1",
+            "Amsterdam WG",
+            "NL",
+            ProtocolKind::WireGuard,
+            Some(30),
+            false,
+        );
+        let s_de = sample_server(
+            "de-1",
+            "Berlin VLESS",
+            "DE",
+            ProtocolKind::Vless,
+            Some(80),
+            false,
+        );
+        let s_jp = sample_server(
+            "jp-1",
+            "Tokyo WG",
+            "JP",
+            ProtocolKind::WireGuard,
+            Some(150),
+            false,
+        );
+        let s_none = sample_server(
+            "de-2",
+            "Munich SS",
+            "DE",
+            ProtocolKind::Shadowsocks,
+            None,
+            false,
+        );
 
         db.upsert_servers(&[s_nl, s_de, s_jp, s_none]).unwrap();
         assert!(db.toggle_favorite("jp-1").unwrap());
@@ -582,7 +615,9 @@ mod tests {
         let ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, vec!["jp-1", "nl-1", "de-1", "de-2"]);
 
-        let wg_only = db.list_servers(None, Some(ProtocolKind::WireGuard)).unwrap();
+        let wg_only = db
+            .list_servers(None, Some(ProtocolKind::WireGuard))
+            .unwrap();
         assert_eq!(wg_only.len(), 2);
 
         let search_de = db.list_servers(Some("germany"), None).unwrap();
@@ -624,8 +659,10 @@ mod tests {
     #[test]
     fn log_append_export_and_clear() {
         let db = Database::open(Path::new(":memory:")).unwrap();
-        db.append_log("INFO", "blueguard::test", "engine ready").unwrap();
-        db.append_log("WARN", "blueguard::dns", "fallback engaged").unwrap();
+        db.append_log("INFO", "blueguard::test", "engine ready")
+            .unwrap();
+        db.append_log("WARN", "blueguard::dns", "fallback engaged")
+            .unwrap();
 
         let listed = db.list_logs(10).unwrap();
         assert_eq!(listed.len(), 2);

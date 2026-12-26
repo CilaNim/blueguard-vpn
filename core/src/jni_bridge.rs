@@ -196,7 +196,9 @@ pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_stopTunnel<'loca
     run_json_call(&mut env, |_env| {
         let engine = get_engine()?;
         let rt = get_or_init_runtime()?;
-        let snapshot = rt.block_on(engine.disconnect()).map_err(|e| e.to_string())?;
+        let snapshot = rt
+            .block_on(engine.disconnect())
+            .map_err(|e| e.to_string())?;
         serde_json::to_string(&snapshot).map_err(|e| e.to_string())
     })
 }
@@ -234,8 +236,7 @@ pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_saveSettingsJson
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         let engine = get_engine()?;
         let json_str = read_jstring(&mut env, &settings_json)?;
-        let settings: AppSettings =
-            serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
+        let settings: AppSettings = serde_json::from_str(&json_str).map_err(|e| e.to_string())?;
         engine.save_settings(&settings).map_err(|e| e.to_string())
     }));
 

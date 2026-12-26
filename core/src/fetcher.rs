@@ -50,7 +50,10 @@ impl NodeFetcher {
         Self {
             client,
             vpngate_url: VPNGATE_API_URL.to_string(),
-            proxy_feeds: DEFAULT_PROXY_FEEDS.iter().map(|s| (*s).to_string()).collect(),
+            proxy_feeds: DEFAULT_PROXY_FEEDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             warp_reg_url: CLOUDFLARE_WARP_REG_URL.to_string(),
         }
     }
@@ -249,8 +252,9 @@ fn build_warp_node(private_key_b64: &str, resp: &WarpRegResponse) -> Result<Serv
         .first()
         .ok_or_else(|| CoreError::Parse("WARP response missing peer".to_string()))?;
 
-    let (host, port) = split_host_port(&peer.endpoint.host)
-        .ok_or_else(|| CoreError::Parse(format!("invalid WARP endpoint: {}", peer.endpoint.host)))?;
+    let (host, port) = split_host_port(&peer.endpoint.host).ok_or_else(|| {
+        CoreError::Parse(format!("invalid WARP endpoint: {}", peer.endpoint.host))
+    })?;
 
     let mut addresses = vec![format!("{}/32", resp.config.interface.addresses.v4)];
     if let Some(v6) = resp.config.interface.addresses.v6.as_deref() {
@@ -309,7 +313,11 @@ pub fn parse_vpngate_csv(csv_body: &str, max_nodes: usize) -> Result<Vec<ServerN
 
         let hostname = cols[0].trim();
         let fallback_ip = cols[1].trim();
-        let ping_ms = cols[3].trim().parse::<u32>().ok().filter(|p| *p > 0 && *p <= 5000);
+        let ping_ms = cols[3]
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|p| *p > 0 && *p <= 5000);
         let speed_bps = cols[4].trim().parse::<f64>().ok();
         let speed_mbps = speed_bps
             .filter(|v| *v > 0.0)
@@ -335,7 +343,9 @@ pub fn parse_vpngate_csv(csv_body: &str, max_nodes: usize) -> Result<Vec<ServerN
 
         let (remote_host, remote_port, proto_hint) = match extract_ovpn_remote(&ovpn_text) {
             Some(info) => info,
-            None if !fallback_ip.is_empty() => (fallback_ip.to_string(), 1194u16, "udp".to_string()),
+            None if !fallback_ip.is_empty() => {
+                (fallback_ip.to_string(), 1194u16, "udp".to_string())
+            }
             None => continue,
         };
 
@@ -487,7 +497,9 @@ pub fn parse_wireguard_conf(conf: &str, source: &str) -> Result<ServerNode, Core
     }
 
     if private_key.is_none() {
-        return Err(CoreError::Parse("WireGuard config missing PrivateKey".to_string()));
+        return Err(CoreError::Parse(
+            "WireGuard config missing PrivateKey".to_string(),
+        ));
     }
     let pub_key = peer_public_key
         .ok_or_else(|| CoreError::Parse("WireGuard config missing peer PublicKey".to_string()))?;
@@ -517,8 +529,9 @@ pub fn parse_wireguard_conf(conf: &str, source: &str) -> Result<ServerNode, Core
 }
 
 pub fn parse_openvpn_conf(conf: &str, source: &str) -> Result<ServerNode, CoreError> {
-    let (host, port, proto) = extract_ovpn_remote(conf)
-        .ok_or_else(|| CoreError::Parse("OpenVPN config missing valid remote directive".to_string()))?;
+    let (host, port, proto) = extract_ovpn_remote(conf).ok_or_else(|| {
+        CoreError::Parse("OpenVPN config missing valid remote directive".to_string())
+    })?;
 
     Ok(ServerNode {
         id: deterministic_id("OVPN", &host, port, &proto),
@@ -541,8 +554,8 @@ pub fn parse_openvpn_conf(conf: &str, source: &str) -> Result<ServerNode, CoreEr
 }
 
 pub fn parse_vless_uri(uri: &str, source: &str) -> Result<ServerNode, CoreError> {
-    let parsed = Url::parse(uri.trim())
-        .map_err(|e| CoreError::Parse(format!("invalid VLESS URI: {e}")))?;
+    let parsed =
+        Url::parse(uri.trim()).map_err(|e| CoreError::Parse(format!("invalid VLESS URI: {e}")))?;
 
     if parsed.scheme() != "vless" {
         return Err(CoreError::Parse("URI scheme is not vless://".to_string()));
@@ -618,10 +631,13 @@ pub fn parse_shadowsocks_uri(uri: &str, source: &str) -> Result<ServerNode, Core
         .unwrap_or(main_part)
         .trim_end_matches('/');
 
-    let (method, _password, host, port) = if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
+    let (method, _password, host, port) = if let Some((userinfo, hostport)) =
+        authority.rsplit_once('@')
+    {
         let (method, password) = parse_ss_userinfo(userinfo)?;
-        let (host, port) = split_host_port(hostport)
-            .ok_or_else(|| CoreError::Parse(format!("invalid Shadowsocks host:port: {hostport}")))?;
+        let (host, port) = split_host_port(hostport).ok_or_else(|| {
+            CoreError::Parse(format!("invalid Shadowsocks host:port: {hostport}"))
+        })?;
         (method, password, host, port)
     } else {
         // Legacy format: entire authority is base64(method:password@host:port)
@@ -629,17 +645,20 @@ pub fn parse_shadowsocks_uri(uri: &str, source: &str) -> Result<ServerNode, Core
             .ok_or_else(|| CoreError::Parse("invalid legacy Shadowsocks base64".to_string()))?;
         let decoded = String::from_utf8(decoded_bytes)
             .map_err(|_| CoreError::Parse("legacy Shadowsocks base64 is not UTF-8".to_string()))?;
-        let (creds, hostport) = decoded
-            .rsplit_once('@')
-            .ok_or_else(|| CoreError::Parse("legacy Shadowsocks missing '@' separator".to_string()))?;
-        let (method, password) = creds
-            .split_once(':')
-            .ok_or_else(|| CoreError::Parse("legacy Shadowsocks missing ':' in credentials".to_string()))?;
+        let (creds, hostport) = decoded.rsplit_once('@').ok_or_else(|| {
+            CoreError::Parse("legacy Shadowsocks missing '@' separator".to_string())
+        })?;
+        let (method, password) = creds.split_once(':').ok_or_else(|| {
+            CoreError::Parse("legacy Shadowsocks missing ':' in credentials".to_string())
+        })?;
         if method.trim().is_empty() || password.is_empty() {
-            return Err(CoreError::Parse("Shadowsocks method/password cannot be empty".to_string()));
+            return Err(CoreError::Parse(
+                "Shadowsocks method/password cannot be empty".to_string(),
+            ));
         }
-        let (host, port) = split_host_port(hostport)
-            .ok_or_else(|| CoreError::Parse(format!("invalid Shadowsocks host:port: {hostport}")))?;
+        let (host, port) = split_host_port(hostport).ok_or_else(|| {
+            CoreError::Parse(format!("invalid Shadowsocks host:port: {hostport}"))
+        })?;
         (method.trim().to_string(), password.to_string(), host, port)
     };
 
@@ -672,8 +691,9 @@ fn parse_ss_userinfo(userinfo: &str) -> Result<(String, String), CoreError> {
     let decoded_candidate = if userinfo.contains(':') {
         percent_decode(userinfo)
     } else {
-        let bytes = decode_base64_flexible(userinfo)
-            .ok_or_else(|| CoreError::Parse("invalid SIP002 Shadowsocks userinfo base64".to_string()))?;
+        let bytes = decode_base64_flexible(userinfo).ok_or_else(|| {
+            CoreError::Parse("invalid SIP002 Shadowsocks userinfo base64".to_string())
+        })?;
         String::from_utf8(bytes)
             .map_err(|_| CoreError::Parse("SIP002 Shadowsocks userinfo is not UTF-8".to_string()))?
     };
@@ -682,7 +702,9 @@ fn parse_ss_userinfo(userinfo: &str) -> Result<(String, String), CoreError> {
         .split_once(':')
         .ok_or_else(|| CoreError::Parse("Shadowsocks userinfo missing ':'".to_string()))?;
     if method.trim().is_empty() || password.is_empty() {
-        return Err(CoreError::Parse("Shadowsocks method/password cannot be empty".to_string()));
+        return Err(CoreError::Parse(
+            "Shadowsocks method/password cannot be empty".to_string(),
+        ));
     }
     Ok((method.trim().to_string(), password.to_string()))
 }
@@ -944,7 +966,8 @@ AllowedIPs = 0.0.0.0/0
         assert_eq!(n2.port, 8443);
         assert_eq!(n2.country_code, "FI");
 
-        let legacy_inner = general_purpose::STANDARD.encode("aes-128-gcm:legacy@198.51.100.22:9000");
+        let legacy_inner =
+            general_purpose::STANDARD.encode("aes-128-gcm:legacy@198.51.100.22:9000");
         let legacy = format!("ss://{legacy_inner}#SE%20Stockholm");
         let n3 = parse_shadowsocks_uri(&legacy, "test").unwrap();
         assert_eq!(n3.host, "198.51.100.22");
