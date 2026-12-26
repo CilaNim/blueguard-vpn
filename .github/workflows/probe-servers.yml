@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: End-to-end sing-box 1.14.11 proxy probe
+      - name: End-to-end sing-box 1.14.11 probe (exact v1.2.9 config + all app domains)
         run: |
           set -euo pipefail
           TMP="$(mktemp -d)"
@@ -23,12 +23,17 @@ jobs:
 
           sb, tmp = sys.argv[1], sys.argv[2]
           nodes = [
-              ("NL Amsterdam VLESS WS", "vless://04969b01-ac6a-4056-b5cd-852ccf45f100@104.16.63.239:80?security=none&allowInsecure=0&encryption=none&type=ws&host=netherlands.vipserver14.workers.dev&path=/?ed=2048#Netherlands%20Amsterdam"),
-              ("FR Paris SS 2022", "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6K1N3dXdzN212UjRwYkE2alhRTUQyak5QZzBBOXhYL096dSthSFlUTWR2Zz0@13.38.103.224:443#France%20Paris"),
-              ("DE Frankfurt SS 2022", "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6OHlPM0FOV2VmdXVHczFsUktYRUNRQTFGRWh4bFdGVjJwcFFNY0JhWm81WT0=@47.254.144.142:443#Germany%20Frankfurt"),
               ("US New York VLESS Reality", "vless://055a1ce8-2a16-4a0d-a2c2-22826c9b2413@47.253.226.114:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.cloudflare.com&fp=chrome&security=reality&pbk=Svl81isn16RPAFnjtmYw7A6TPnsEPLHuYYaJht65Rzc&sid=#United%20States%20New%20York"),
+              ("FR Paris SS 2022", "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6K1N3dXdzN212UjRwYkE2alhRTUQyak5QZzBBOXhYL096dSthSFlUTWR2Zz0@13.38.103.224:443#France%20Paris"),
               ("US New York SS", "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpRQ1hEeHVEbFRUTUQ3anRnSFVqSW9q@193.29.139.212:8080#United%20States%20New%20York%20SS"),
-              ("CA Toronto SS", "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTozaDNoYjJncHRxejZzdXl0@198.100.154.175:8080#Canada%20Toronto%20SS"),
+          ]
+          urls = [
+              ("Google", "https://www.google.com/generate_204"),
+              ("YouTube", "https://www.youtube.com/generate_204"),
+              ("Instagram", "https://www.instagram.com/"),
+              ("Telegram", "https://api.telegram.org/"),
+              ("Gemini", "https://gemini.google.com/"),
+              ("WhatsApp", "https://www.whatsapp.com/"),
           ]
 
           def b64dec(s):
@@ -47,8 +52,8 @@ jobs:
                       "server_port": u.port,
                       "uuid": u.username,
                       "connect_timeout": "10s",
-                      "tcp_keep_alive": "10s",
-                      "tcp_keep_alive_interval": "5s",
+                      "tcp_keep_alive": "60s",
+                      "tcp_keep_alive_interval": "30s",
                       "udp_fragment": True,
                   }
                   if q.get("flow"):
@@ -63,12 +68,6 @@ jobs:
                       if sec == "reality" and q.get("pbk"):
                           tls["reality"] = {"enabled": True, "public_key": q["pbk"], "short_id": q.get("sid", "")}
                       out["tls"] = tls
-                  if q.get("type") == "ws":
-                      out["transport"] = {
-                          "type": "ws",
-                          "path": q.get("path") or "/",
-                          "headers": {"Host": q.get("host") or q.get("sni") or u.hostname},
-                      }
                   return out
               else:
                   body = uri[5:].split("#", 1)[0].split("?", 1)[0].rstrip("/")
@@ -84,18 +83,26 @@ jobs:
                       "method": method,
                       "password": password,
                       "connect_timeout": "10s",
-                      "tcp_keep_alive": "10s",
-                      "tcp_keep_alive_interval": "5s",
+                      "tcp_keep_alive": "60s",
+                      "tcp_keep_alive_interval": "30s",
                       "udp_fragment": True,
                   }
 
-          for idx, (name, uri) in enumerate(nodes):
-              port = 18080 + idx
-              cfg = {
+          def make_cfg(uri, port, dns_detour):
+              remote_dns = {
+                  "tag": "remote-dns",
+                  "type": "https",
+                  "server": "dns.adguard-dns.com",
+                  "path": "/dns-query",
+                  "domain_resolver": "local-dns",
+              }
+              if dns_detour:
+                  remote_dns["detour"] = dns_detour
+              return {
                   "log": {"level": "warn", "timestamp": True},
                   "dns": {
                       "servers": [
-                          {"tag": "remote-dns", "type": "https", "server": "dns.adguard-dns.com", "path": "/dns-query", "domain_resolver": "local-dns"},
+                          remote_dns,
                           {"tag": "local-dns", "type": "udp", "server": "94.140.14.14"},
                       ],
                       "final": "remote-dns",
@@ -106,8 +113,10 @@ jobs:
                   "route": {
                       "default_domain_resolver": "local-dns",
                       "rules": [
-                          {"action": "sniff"},
-                          {"protocol": "dns", "action": "hijack-dns"},
+                          {"action": "sniff", "timeout": "150ms"},
+                          {"protocol": "dns", "port": 53, "action": "hijack-dns"},
+                          {"port": [853], "outbound": "direct"},
+                          {"ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct"},
                           {"network": "udp", "port": 443, "action": "reject"},
                           {"ip_is_private": True, "outbound": "direct"},
                           {"domain_suffix": [".kg"], "outbound": "direct"},
@@ -116,18 +125,22 @@ jobs:
                       "final": "proxy",
                   },
               }
+
+          for idx, (name, uri) in enumerate(nodes):
+              print(f"\n=== {name} (detour=proxy, v1.2.9 EXACT) ===")
+              port = 18080 + idx
               cfg_path = os.path.join(tmp, f"cfg-{idx}.json")
               with open(cfg_path, "w") as f:
-                  json.dump(cfg, f)
+                  json.dump(make_cfg(uri, port, "proxy"), f)
               proc = subprocess.Popen([sb, "run", "-c", cfg_path], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
               time.sleep(1.2)
               try:
-                  res = subprocess.run(
-                      ["curl", "-sS", "-o", "/dev/null", "-w", "HTTP=%{http_code} TIME=%{time_total}s", "--max-time", "8", "--socks5-hostname", f"127.0.0.1:{port}", "https://www.google.com/generate_204"],
-                      capture_output=True, text=True
-                  )
-                  status = "PASS" if "HTTP=204" in res.stdout else "FAIL"
-                  print(f"{status:4s} | {name:28s} | {res.stdout} {res.stderr.strip()}")
+                  for label, url in urls:
+                      res = subprocess.run(
+                          ["curl", "-sS", "-o", "/dev/null", "-w", "HTTP=%{http_code} TIME=%{time_total}s", "--max-time", "8", "--socks5-hostname", f"127.0.0.1:{port}", url],
+                          capture_output=True, text=True
+                      )
+                      print(f"  {label:10s} | {res.stdout} {res.stderr.strip()}")
               finally:
                   proc.terminate()
                   try:
@@ -135,6 +148,6 @@ jobs:
                   except Exception:
                       proc.kill()
                       out, _ = proc.communicate()
-                  if status != "PASS" and out.strip():
-                      print("     LOG:", out.strip().replace("\n", " | ")[:400])
+                  if out.strip():
+                      print("  LOG:", out.strip().replace("\n", " | ")[:600])
           PY
