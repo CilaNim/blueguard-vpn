@@ -29,11 +29,8 @@ pub struct BlueGuardEngine {
     checker: Arc<NodeChecker>,
 }
 
-const DEAD_LEGACY_BOOTSTRAP_HOSTS: &[&str] = &[
-    "104.16.63.239",
-    "47.254.144.142",
-    "198.100.154.175",
-];
+const DEAD_LEGACY_BOOTSTRAP_HOSTS: &[&str] =
+    &["104.16.63.239", "47.254.144.142", "198.100.154.175"];
 
 impl BlueGuardEngine {
     pub fn new(db_path: &Path) -> Result<Self, CoreError> {
