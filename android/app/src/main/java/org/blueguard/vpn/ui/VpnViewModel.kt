@@ -30,6 +30,7 @@ data class VpnUiState(
     val engineReady: Boolean = false,
     val snapshot: TunnelSnapshot = TunnelSnapshot(),
     val servers: List<ServerNode> = emptyList(),
+    val allServersSnapshot: List<ServerNode> = emptyList(),
     val selectedServerId: String? = null,
     val searchQuery: String = "",
     val protocolFilter: ProtocolKind? = null,
@@ -43,8 +44,9 @@ data class VpnUiState(
     val errorMessage: String? = null
 ) {
     val selectedServer: ServerNode?
-        get() = snapshot.activeServer
-            ?: servers.firstOrNull { it.id == selectedServerId }
+        get() = servers.firstOrNull { it.id == selectedServerId }
+            ?: allServersSnapshot.firstOrNull { it.id == selectedServerId }
+            ?: snapshot.activeServer
             ?: servers.firstOrNull()
 }
 
@@ -134,9 +136,15 @@ class VpnViewModel : ViewModel() {
                 }
                 _uiState.update { current ->
                     val fallbackId = loadedServers.firstOrNull()?.id
+                    val filtered = filterServersInMemory(
+                        loadedServers,
+                        current.searchQuery,
+                        current.protocolFilter
+                    )
                     current.copy(
                         settings = loadedSettings,
-                        servers = loadedServers,
+                        allServersSnapshot = loadedServers,
+                        servers = filtered,
                         selectedServerId = current.selectedServerId ?: fallbackId,
                         snapshot = initialSnapshot ?: current.snapshot
                     )
@@ -235,35 +243,72 @@ class VpnViewModel : ViewModel() {
         return BlueGuardJson.decodeFromString<List<ServerNode>>(raw)
     }
 
+    private fun filterServersInMemory(
+        source: List<ServerNode>,
+        query: String,
+        protocol: ProtocolKind?
+    ): List<ServerNode> {
+        val q = query.trim().lowercase()
+        return source
+            .filter { node ->
+                val protoOk = protocol == null || node.protocol == protocol
+                if (!protoOk) return@filter false
+                if (q.isEmpty()) return@filter true
+                node.name.lowercase().contains(q) ||
+                    node.countryName.lowercase().contains(q) ||
+                    node.countryCode.lowercase().contains(q) ||
+                    node.city.lowercase().contains(q) ||
+                    node.host.lowercase().contains(q)
+            }
+            .sortedWith(
+                compareByDescending<ServerNode> { it.isFavorite }
+                    .thenBy { it.pingMs ?: Int.MAX_VALUE }
+                    .thenBy { it.countryName }
+            )
+    }
+
     fun selectServer(server: ServerNode) {
-        _uiState.update { it.copy(selectedServerId = server.id, errorMessage = null) }
+        _uiState.update { current ->
+            val isLive = current.snapshot.status is TunnelStatus.Connected ||
+                current.snapshot.status is TunnelStatus.Connecting ||
+                current.snapshot.status is TunnelStatus.Reconnecting
+            current.copy(
+                selectedServerId = server.id,
+                errorMessage = null,
+                snapshot = if (isLive) {
+                    current.snapshot
+                } else {
+                    current.snapshot.copy(activeServer = server)
+                }
+            )
+        }
     }
 
     fun onSearchQueryChange(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
-        reloadServers()
+        _uiState.update { current ->
+            current.copy(
+                searchQuery = query,
+                servers = filterServersInMemory(
+                    current.allServersSnapshot,
+                    query,
+                    current.protocolFilter
+                ),
+                errorMessage = null
+            )
+        }
     }
 
     fun onProtocolFilterChange(protocol: ProtocolKind?) {
-        _uiState.update { it.copy(protocolFilter = protocol) }
-        reloadServers()
-    }
-
-    private fun reloadServers() {
-        if (!_uiState.value.engineReady) return
-        val q = _uiState.value.searchQuery
-        val proto = _uiState.value.protocolFilter
-        viewModelScope.launch {
-            try {
-                val list = withContext(Dispatchers.IO) { queryServersInternal(q, proto) }
-                _uiState.update { it.copy(servers = list, errorMessage = null) }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(errorMessage = "Ошибка фильтрации серверов: ${t.message ?: "сбой"}")
-                }
-            }
+        _uiState.update { current ->
+            current.copy(
+                protocolFilter = protocol,
+                servers = filterServersInMemory(
+                    current.allServersSnapshot,
+                    current.searchQuery,
+                    protocol
+                ),
+                errorMessage = null
+            )
         }
     }
 
@@ -282,15 +327,21 @@ class VpnViewModel : ViewModel() {
                     }
                     return@launch
                 }
-                val list = withContext(Dispatchers.IO) {
-                    queryServersInternal(_uiState.value.searchQuery, _uiState.value.protocolFilter)
+                val allList = withContext(Dispatchers.IO) {
+                    queryServersInternal("", null)
                 }
                 _uiState.update { current ->
+                    val filtered = filterServersInMemory(
+                        allList,
+                        current.searchQuery,
+                        current.protocolFilter
+                    )
                     current.copy(
                         isRefreshing = false,
-                        servers = list,
-                        selectedServerId = current.selectedServerId ?: list.firstOrNull()?.id,
-                        infoMessage = "Серверы обновлены: ${list.size}"
+                        allServersSnapshot = allList,
+                        servers = filtered,
+                        selectedServerId = current.selectedServerId ?: allList.firstOrNull()?.id,
+                        infoMessage = "Серверы обновлены: ${allList.size}"
                     )
                 }
             } catch (ce: CancellationException) {
@@ -331,13 +382,19 @@ class VpnViewModel : ViewModel() {
                 } catch (_: Throwable) {
                     emptyList()
                 }
-                val updatedList = withContext(Dispatchers.IO) {
-                    queryServersInternal(_uiState.value.searchQuery, _uiState.value.protocolFilter)
+                val allList = withContext(Dispatchers.IO) {
+                    queryServersInternal("", null)
                 }
                 _uiState.update { current ->
+                    val filtered = filterServersInMemory(
+                        allList,
+                        current.searchQuery,
+                        current.protocolFilter
+                    )
                     current.copy(
                         isImporting = false,
-                        servers = updatedList,
+                        allServersSnapshot = allList,
+                        servers = filtered,
                         selectedServerId = imported.firstOrNull()?.id ?: current.selectedServerId,
                         infoMessage = if (imported.isNotEmpty()) {
                             "Импортировано узлов: ${imported.size}"
@@ -361,21 +418,43 @@ class VpnViewModel : ViewModel() {
     }
 
     fun toggleFavorite(serverId: String) {
+        // Optimistic instant flip in memory (0 ms UI feedback)
+        _uiState.update { current ->
+            val updatedAll = current.allServersSnapshot.map { node ->
+                if (node.id == serverId) node.copy(isFavorite = !node.isFavorite) else node
+            }
+            current.copy(
+                allServersSnapshot = updatedAll,
+                servers = filterServersInMemory(
+                    updatedAll,
+                    current.searchQuery,
+                    current.protocolFilter
+                )
+            )
+        }
         if (!_uiState.value.engineReady) return
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     NativeBridge.toggleFavorite(serverId)
                 }
-                val updated = withContext(Dispatchers.IO) {
-                    queryServersInternal(_uiState.value.searchQuery, _uiState.value.protocolFilter)
-                }
-                _uiState.update { it.copy(servers = updated) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                _uiState.update {
-                    it.copy(errorMessage = "Не удалось обновить избранное: ${t.message ?: "сбой"}")
+                // Revert on persistence error
+                _uiState.update { current ->
+                    val revertedAll = current.allServersSnapshot.map { node ->
+                        if (node.id == serverId) node.copy(isFavorite = !node.isFavorite) else node
+                    }
+                    current.copy(
+                        allServersSnapshot = revertedAll,
+                        servers = filterServersInMemory(
+                            revertedAll,
+                            current.searchQuery,
+                            current.protocolFilter
+                        ),
+                        errorMessage = "Не удалось обновить избранное: ${t.message ?: "сбой"}"
+                    )
                 }
             }
         }

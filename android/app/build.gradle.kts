@@ -13,8 +13,8 @@ android {
         applicationId = "org.blueguard.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.2.1"
+        versionCode = 8
+        versionName = "1.2.2"
 
         ndk {
             abiFilters += "arm64-v8a"

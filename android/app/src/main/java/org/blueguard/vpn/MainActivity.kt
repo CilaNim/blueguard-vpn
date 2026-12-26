@@ -162,8 +162,15 @@ class MainActivity : ComponentActivity() {
                                 onRefresh = viewModel::refreshServers,
                                 onImportConfig = viewModel::importConfig,
                                 onSelectServer = { node ->
+                                    val status = uiState.snapshot.status
+                                    val isLive = status is TunnelStatus.Connected ||
+                                        status is TunnelStatus.Connecting ||
+                                        status is TunnelStatus.Reconnecting
                                     viewModel.selectServer(node)
                                     currentTab = 0
+                                    if (isLive && node.id != uiState.snapshot.activeServer?.id) {
+                                        startVpnService(node.id)
+                                    }
                                 },
                                 onToggleFavorite = viewModel::toggleFavorite,
                                 onDismissError = viewModel::clearError,
