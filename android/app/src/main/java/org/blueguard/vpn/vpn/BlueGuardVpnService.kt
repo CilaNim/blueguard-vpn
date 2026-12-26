@@ -207,7 +207,7 @@ class BlueGuardVpnService : VpnService() {
     private suspend fun startEngineAndTun(node: ServerNode, settings: AppSettings): Boolean {
         stopAllEngines()
 
-        if (node.protocol == ProtocolKind.OVPN) {
+        if (node.protocol == ProtocolKind.OpenVpn) {
             return startLegacyRustOpenVpn(node, settings)
         }
 
@@ -357,14 +357,14 @@ class BlueGuardVpnService : VpnService() {
             uptimeSecs = 0L
         )
         updateNotification(
-            title = "BlueGuard · ${node.countryName} (${node.protocol.name})",
+            title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
             text = "Защищено · ↑ 0 Б/с  ↓ 0 Б/с"
         )
 
         while (serviceScope.isActive && !userDisconnectRequested) {
             delay(STATS_POLL_INTERVAL_MS)
 
-            val procAlive = if (node.protocol == ProtocolKind.OVPN) {
+            val procAlive = if (node.protocol == ProtocolKind.OpenVpn) {
                 true
             } else {
                 singBoxProcess?.isAlive == true && tproxyRunning && TProxyService.TProxyIsRunning()
@@ -403,7 +403,7 @@ class BlueGuardVpnService : VpnService() {
                 uptimeSecs = uptimeSecs
             )
             updateNotification(
-                title = "BlueGuard · ${node.countryName} (${node.protocol.name})",
+                title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
                 text = "Защищено · ↑ ${formatSpeed(txBps)}  ↓ ${formatSpeed(rxBps)}"
             )
         }

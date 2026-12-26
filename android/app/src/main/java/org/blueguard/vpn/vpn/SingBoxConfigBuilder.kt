@@ -42,10 +42,10 @@ object SingBoxConfigBuilder {
 
     fun buildSingBoxConfig(node: ServerNode, settings: AppSettings): String {
         val outbound = when (node.protocol) {
-            ProtocolKind.VLESS -> buildVlessOutbound(node)
-            ProtocolKind.SS -> buildShadowsocksOutbound(node)
-            ProtocolKind.WG -> buildWireGuardOutbound(node)
-            ProtocolKind.OVPN -> throw IllegalArgumentException(
+            ProtocolKind.Vless -> buildVlessOutbound(node)
+            ProtocolKind.Shadowsocks -> buildShadowsocksOutbound(node)
+            ProtocolKind.WireGuard -> buildWireGuardOutbound(node)
+            ProtocolKind.OpenVpn -> throw IllegalArgumentException(
                 "OpenVPN не поддерживается движком sing-box. Выберите VLESS, SS или WireGuard."
             )
         }
