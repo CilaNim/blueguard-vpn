@@ -355,7 +355,15 @@ class BlueGuardVpnService : VpnService() {
         // so payments work directly with zero latency and no VPN anti-fraud blocks.
         applySplitTunneling(builder, PaymentApps.findInstalledPaymentPackages(this).toList())
 
-        return builder.establish()
+        val pfd = builder.establish()
+        if (pfd != null) {
+            try {
+                // Follow active underlying network (smooth Wi-Fi <-> 4G/LTE handoff)
+                setUnderlyingNetworks(null)
+            } catch (_: Throwable) {
+            }
+        }
+        return pfd
     }
 
     private suspend fun monitorActiveTunnel(node: ServerNode) {

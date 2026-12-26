@@ -223,6 +223,8 @@ jobs:
               "rules": [
                 { "action": "sniff" },
                 { "protocol": "dns", "action": "hijack-dns" },
+                { "port": [853], "outbound": "direct" },
+                { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
                 { "network": "udp", "port": 443, "action": "reject" },
                 { "ip_is_private": true, "outbound": "direct" },
                 { "domain_suffix": [".kg"], "outbound": "direct" },

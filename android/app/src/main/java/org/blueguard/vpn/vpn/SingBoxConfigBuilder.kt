@@ -36,8 +36,8 @@ object SingBoxConfigBuilder {
         sb.appendLine("  tcp-buffer-size: 262144")
         sb.appendLine("  max-session-count: 0")
         sb.appendLine("  connect-timeout: 10000")
-        sb.appendLine("  read-write-timeout: 300000")
-        sb.appendLine("  log-level: warn")
+        sb.appendLine("  read-write-timeout: 180000")
+        sb.appendLine("  log-level: error")
         return sb.toString()
     }
 
@@ -151,14 +151,34 @@ object SingBoxConfigBuilder {
                                     put("action", "sniff")
                                 }
                             )
-                            // 2. Hijack DNS straight into sing-box AdGuard DoH cache (stops UDP:53 hangs)
+                            // 2. Hijack plain DNS (port 53) into sing-box AdGuard DoH cache
                             add(
                                 buildJsonObject {
                                     put("protocol", "dns")
                                     put("action", "hijack-dns")
                                 }
                             )
-                            // 3. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
+                            // 3. Allow Android Private DNS (DoT/DoQ port 853) & AdGuard IPs directly
+                            //    (still encrypted TLS, fixes "No access to private DNS server" completely)
+                            add(
+                                buildJsonObject {
+                                    put("port", buildJsonArray { add(JsonPrimitive(853)) })
+                                    put("outbound", "direct")
+                                }
+                            )
+                            add(
+                                buildJsonObject {
+                                    put(
+                                        "ip_cidr",
+                                        buildJsonArray {
+                                            add(JsonPrimitive("94.140.14.14/32"))
+                                            add(JsonPrimitive("94.140.15.15/32"))
+                                        }
+                                    )
+                                    put("outbound", "direct")
+                                }
+                            )
+                            // 4. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
                             add(
                                 buildJsonObject {
                                     put("network", "udp")
