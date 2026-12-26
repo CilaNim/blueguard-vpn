@@ -506,7 +506,7 @@ class BlueGuardVpnService : VpnService() {
         val mapped = listOf(settings.dnsPrimary, settings.dnsSecondary)
             .mapNotNull(::mapDnsEndpointToIp)
             .distinct()
-        return mapped.ifEmpty { listOf(DNS_CLOUDFLARE_IP, DNS_QUAD9_IP) }
+        return mapped.ifEmpty { listOf("94.140.14.14", "94.140.15.15") }
     }
 
     private fun mapDnsEndpointToIp(endpoint: String): String? {
@@ -516,6 +516,8 @@ class BlueGuardVpnService : VpnService() {
 
         val normalized = trimmed.lowercase()
         return when {
+            normalized.contains("adguard") || normalized.contains("94.140.14.14") -> "94.140.14.14"
+            normalized.contains("94.140.15.15") -> "94.140.15.15"
             normalized.contains("1.1.1.1") || normalized.contains("cloudflare-dns.com") -> DNS_CLOUDFLARE_IP
             normalized.contains("1.0.0.1") -> "1.0.0.1"
             normalized.contains("9.9.9.9") || normalized.contains("quad9.net") -> DNS_QUAD9_IP

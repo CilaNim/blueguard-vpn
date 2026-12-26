@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_DNS_PRIMARY: &str = "https://1.1.1.1/dns-query";
-pub const DEFAULT_DNS_SECONDARY: &str = "https://dns.quad9.net/dns-query";
+pub const DEFAULT_DNS_PRIMARY: &str = "https://dns.adguard-dns.com/dns-query";
+pub const DEFAULT_DNS_SECONDARY: &str = "https://dns.adguard-dns.com/dns-query";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolKind {

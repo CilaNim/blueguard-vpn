@@ -172,8 +172,8 @@ data class AppSettings(
     @SerialName("split_excluded_apps") val splitExcludedApps: List<String> = emptyList(),
     @SerialName("split_excluded_domains") val splitExcludedDomains: List<String> = emptyList(),
     @SerialName("preferred_protocol") val preferredProtocol: ProtocolKind = ProtocolKind.WireGuard,
-    @SerialName("dns_primary") val dnsPrimary: String = "https://1.1.1.1/dns-query",
-    @SerialName("dns_secondary") val dnsSecondary: String = "https://dns.quad9.net/dns-query",
+    @SerialName("dns_primary") val dnsPrimary: String = "https://dns.adguard-dns.com/dns-query",
+    @SerialName("dns_secondary") val dnsSecondary: String = "https://dns.adguard-dns.com/dns-query",
     @SerialName("dns_protocol") val dnsProtocol: DnsProtocol = DnsProtocol.DoH
 )
 

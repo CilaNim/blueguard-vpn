@@ -17,8 +17,8 @@
     split_excluded_apps: [],
     split_excluded_domains: [],
     preferred_protocol: "WG",
-    dns_primary: "https://1.1.1.1/dns-query",
-    dns_secondary: "https://dns.quad9.net/dns-query",
+    dns_primary: "https://dns.adguard-dns.com/dns-query",
+    dns_secondary: "https://dns.adguard-dns.com/dns-query",
     dns_protocol: "DoH",
   };
 

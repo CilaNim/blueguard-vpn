@@ -51,11 +51,11 @@ object SingBoxConfigBuilder {
             )
         }
 
-        val dnsUrl = settings.dnsPrimary.trim().ifEmpty { "https://1.1.1.1/dns-query" }
+        val dnsUrl = settings.dnsPrimary.trim().ifEmpty { "https://dns.adguard-dns.com/dns-query" }
         val dnsHost = try {
-            Uri.parse(dnsUrl).host ?: "1.1.1.1"
+            Uri.parse(dnsUrl).host ?: "dns.adguard-dns.com"
         } catch (_: Throwable) {
-            "1.1.1.1"
+            "dns.adguard-dns.com"
         }
         val useDoh = dnsUrl.startsWith("https://", ignoreCase = true)
 
@@ -91,7 +91,7 @@ object SingBoxConfigBuilder {
                                 buildJsonObject {
                                     put("tag", "local-dns")
                                     put("type", "udp")
-                                    put("server", "1.1.1.1")
+                                    put("server", "94.140.14.14")
                                 }
                             )
                         }
