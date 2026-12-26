@@ -155,11 +155,11 @@ jobs:
             echo "ERROR: Missing shared libraries detected!" >&2
             exit 1
           fi
-          echo "--- 10s xvfb smoke launch ---"
-          BLUEGUARD_DRY_RUN=1 APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session -- xvfb-run -a "$BIN" >"$WORK/stdout.log" 2>"$WORK/stderr.log" &
+          echo "--- 10s xvfb smoke launch (via AppRun) ---"
+          BLUEGUARD_DRY_RUN=1 APPDIR="$WORK/squashfs-root" dbus-run-session -- xvfb-run -a "$WORK/squashfs-root/AppRun" >"$WORK/stdout.log" 2>"$WORK/stderr.log" &
           XVFB_PID=$!
           sleep 10
-          APP_PID="$(pgrep -f "$BIN" | head -n 1 || true)"
+          APP_PID="$(pgrep -f "blueguard-desktop" | head -n 1 || true)"
           if [ -z "$APP_PID" ] || ! kill -0 "$APP_PID" 2>/dev/null; then
             echo "STDOUT:"; cat "$WORK/stdout.log" || true
             echo "STDERR:"; cat "$WORK/stderr.log" || true
@@ -229,8 +229,9 @@ jobs:
             build --release \
             --package blueguard-core \
             --manifest-path core/Cargo.toml
+          rm -f android/app/src/main/jniLibs/arm64-v8a/libboringtun.so
           test -f android/app/src/main/jniLibs/arm64-v8a/libblueguard_core.so
-          ls -lh android/app/src/main/jniLibs/arm64-v8a/libblueguard_core.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -261,7 +262,22 @@ jobs:
           echo "--- aapt2 dump xmltree AndroidManifest.xml (services & permissions) ---"
           "$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "uses-permission|service|BIND_VPN_SERVICE|VpnService|MainActivity|BlueGuardVpnService" -C 1
           echo "--- apksigner verify ---"
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          if [ -z "${BLUEGUARD_KEYSTORE_PATH:-}" ] && [ -f "$HOME/.android/debug.keystore" ]; then
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$HOME/.android/debug.keystore" \
+              --ks-pass pass:android \
+              --key-pass pass:android \
+              --ks-key-alias androiddebugkey \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --min-sdk-version 21 \
+              "$APK"
+          fi
+          VERIFY_OUT="$("$BUILD_TOOLS/apksigner" verify --verbose --min-sdk-version 21 --print-certs "$APK")"
+          echo "$VERIFY_OUT"
+          echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true"
+          echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
           echo "--- readelf -d libblueguard_core.so ---"
           TMP_SO="$(mktemp -d)"
           unzip -q "$APK" "lib/arm64-v8a/libblueguard_core.so" -d "$TMP_SO"
