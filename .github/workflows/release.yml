@@ -167,6 +167,72 @@ jobs:
           rm -rf "$TMP"
           ls -lh "$OUT/"
 
+      - name: Validate sing-box 1.14 config schema
+        run: |
+          set -euo pipefail
+          TMP="$(mktemp -d)"
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz" -o "$TMP/sb-linux.tar.gz"
+          tar -xzf "$TMP/sb-linux.tar.gz" -C "$TMP"
+          SB_LINUX="$(find "$TMP" -type f -name 'sing-box' | head -n 1)"
+          cat > "$TMP/test-config.json" <<'EOF'
+          {
+            "log": { "level": "warn", "timestamp": true },
+            "dns": {
+              "servers": [
+                {
+                  "tag": "remote-dns",
+                  "type": "https",
+                  "server": "dns.adguard-dns.com",
+                  "path": "/dns-query",
+                  "domain_resolver": "local-dns"
+                },
+                {
+                  "tag": "local-dns",
+                  "type": "udp",
+                  "server": "94.140.14.14"
+                }
+              ],
+              "final": "remote-dns",
+              "strategy": "ipv4_only"
+            },
+            "inbounds": [
+              {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": 10808
+              }
+            ],
+            "outbounds": [
+              {
+                "type": "shadowsocks",
+                "tag": "proxy",
+                "server": "198.100.154.175",
+                "server_port": 8080,
+                "method": "aes-256-gcm",
+                "password": "test-password",
+                "connect_timeout": "10s",
+                "tcp_keep_alive": "15s",
+                "tcp_keep_alive_interval": "10s",
+                "udp_fragment": true
+              },
+              { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+              "default_domain_resolver": "local-dns",
+              "rules": [
+                { "ip_is_private": true, "outbound": "direct" },
+                { "domain_suffix": [".kg"], "outbound": "direct" },
+                { "ip_cidr": ["::/0"], "action": "reject" }
+              ],
+              "final": "proxy"
+            }
+          }
+          EOF
+          "$SB_LINUX" check -c "$TMP/test-config.json"
+          echo "sing-box 1.14.11 config check PASSED"
+          rm -rf "$TMP"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -234,6 +300,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -270,11 +338,17 @@ jobs:
           REL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
           APK_FILE="$(find dist -maxdepth 1 -type f -name '*.apk' | head -n 1)"
           EXE_FILE="$(find dist -maxdepth 1 -type f -name '*.exe' | head -n 1)"
-          MSG="BlueGuard VPN ${TAG} (${SHORT_SHA})%0AСборка Windows + Android готова.%0AРелиз: ${REL_URL}"
+          if [ -f "RELEASE_NOTES.md" ]; then
+            NOTES="$(cat RELEASE_NOTES.md)"
+          else
+            NOTES="$(git log -1 --pretty=%B)"
+          fi
+          MSG="$(printf 'BlueGuard VPN %s (%s)\nСборка Windows + Android готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$SHORT_SHA" "$NOTES" "$REL_URL")"
 
           curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d "chat_id=${TELEGRAM_CHAT_ID}" \
-            -d "text=${MSG}" >/dev/null
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${MSG}" \
+            --data-urlencode "disable_web_page_preview=true" >/dev/null
 
           for f in "$APK_FILE" "$EXE_FILE" "dist/SHA256SUMS.txt"; do
             if [ -n "$f" ] && [ -f "$f" ]; then

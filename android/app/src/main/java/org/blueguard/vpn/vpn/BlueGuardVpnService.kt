@@ -164,10 +164,16 @@ class BlueGuardVpnService : VpnService() {
 
                 val connected = startEngineAndTun(node, settings)
                 if (!connected) {
-                    VpnRuntimeState.setReconnecting(node, "Повтор подключения к ${node.countryName}...")
+                    val lastErr = VpnRuntimeState.state.value.errorMessage
+                    val msg = if (!lastErr.isNullOrBlank()) {
+                        lastErr
+                    } else {
+                        "Повтор подключения к ${node.countryName}..."
+                    }
+                    VpnRuntimeState.setError(msg)
                     updateNotification(
                         title = "BlueGuard · ${node.countryName}",
-                        text = "Переподключение..."
+                        text = msg.take(120)
                     )
                     delay(backoffMs)
                     backoffMs = (backoffMs * 2).coerceAtMost(8000L)
@@ -250,10 +256,8 @@ class BlueGuardVpnService : VpnService() {
                         if (line.isNotBlank()) {
                             lastOutput.set(line.take(180))
                         }
-                        if (line.contains("ERROR", ignoreCase = true) ||
-                            line.contains("FATAL", ignoreCase = true)
-                        ) {
-                            VpnRuntimeState.setReconnecting(activeNode, line.take(140))
+                        if (line.contains("FATAL", ignoreCase = true)) {
+                            VpnRuntimeState.setError(line.take(160))
                         }
                     }
                 }

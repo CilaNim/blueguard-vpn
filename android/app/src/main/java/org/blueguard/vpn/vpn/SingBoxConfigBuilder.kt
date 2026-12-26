@@ -15,6 +15,7 @@ import org.blueguard.vpn.core.ServerNode
 object SingBoxConfigBuilder {
     const val LOCAL_SOCKS_HOST = "127.0.0.1"
     const val LOCAL_SOCKS_PORT = 10808
+    private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
 
     fun buildTProxyYaml(mtu: Int, blockIpv6: Boolean): String {
         val sb = StringBuilder()
@@ -82,9 +83,11 @@ object SingBoxConfigBuilder {
                                         put("path", "/dns-query")
                                     } else {
                                         put("type", "udp")
-                                        put("server", dnsHost.ifEmpty { "1.1.1.1" })
+                                        put("server", dnsHost.ifEmpty { "94.140.14.14" })
                                     }
-                                    put("detour", "direct")
+                                    if (!IPV4_LITERAL.matches(dnsHost)) {
+                                        put("domain_resolver", "local-dns")
+                                    }
                                 }
                             )
                             add(

@@ -17,6 +17,8 @@ param(
 
     [string]$Caption = "BlueGuard VPN — свежая локальная сборка",
 
+    [string]$NotesFile = "RELEASE_NOTES.md",
+
     [string]$BotToken = $env:TELEGRAM_BOT_TOKEN,
 
     [string]$ChatId = $env:TELEGRAM_CHAT_ID
@@ -49,6 +51,17 @@ if (-not $curl) {
 
 $apiUrl = "https://api.telegram.org/bot$BotToken/sendDocument"
 Write-Host "Отправляю $(Split-Path $resolved -Leaf) ($([math]::Round($sizeBytes / 1MB, 2)) МБ) в chat_id=$ChatId..."
+
+if (-not [string]::IsNullOrWhiteSpace($NotesFile) -and (Test-Path -LiteralPath $NotesFile)) {
+    $notesText = Get-Content -LiteralPath $NotesFile -Raw -Encoding UTF8
+    if (-not [string]::IsNullOrWhiteSpace($notesText)) {
+        $msgUrl = "https://api.telegram.org/bot$BotToken/sendMessage"
+        $null = & $curl.Source -sS -X POST $msgUrl `
+            --data-urlencode "chat_id=$ChatId" `
+            --data-urlencode "text=$Caption`n`n$notesText" `
+            --data-urlencode "disable_web_page_preview=true"
+    }
+}
 
 $response = & $curl.Source -sS -w "`n%{http_code}" -X POST $apiUrl `
     -F "chat_id=$ChatId" `
