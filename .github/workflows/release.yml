@@ -54,6 +54,40 @@ jobs:
           '{"bundle":{"resources":["wintun.dll"]}}' | Set-Content -Path $winConfig -Encoding UTF8NoBOM
           npx --prefix .. tauri build --bundles nsis --config $winConfig
 
+      - name: Verify Windows installer, wintun.dll & 10s smoke launch
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "target\release\bundle\nsis\*.exe" | Select-Object -First 1
+          if (-not $installer) { throw "NSIS installer not found" }
+          Write-Host "Installer: $($installer.FullName) ($($installer.Length) bytes)"
+          $instDir = Join-Path $env:RUNNER_TEMP "blueguard-smoke"
+          New-Item -ItemType Directory -Force -Path $instDir | Out-Null
+          $setupProc = Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
+          if ($setupProc.ExitCode -ne 0) { throw "Silent install exited with $($setupProc.ExitCode)" }
+          $exe = Get-ChildItem -Path $instDir -Filter "blueguard*.exe" -Recurse | Where-Object { $_.Name -notmatch "uninstall" } | Select-Object -First 1
+          $dll = Get-ChildItem -Path $instDir -Filter "wintun.dll" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "Installed app executable not found under $instDir" }
+          if (-not $dll) { throw "wintun.dll NOT bundled under $instDir" }
+          $expectedHash = ((Get-Content "desktop\src-tauri\wintun.dll.sha256" -Raw).Trim() -split '\s+')[0].ToLower()
+          $actualHash = (Get-FileHash -LiteralPath $dll.FullName -Algorithm SHA256).Hash.ToLower()
+          if ($actualHash -ne $expectedHash) { throw "wintun.dll hash mismatch: $actualHash != $expectedHash" }
+          Write-Host "Verified exe=$($exe.Name) ($($exe.Length)B) and wintun.dll ($($dll.Length)B, SHA-256 OK)"
+          $env:BLUEGUARD_DRY_RUN = "1"
+          $app = Start-Process -FilePath $exe.FullName -PassThru -RedirectStandardError "$env:RUNNER_TEMP\win-stderr.log" -RedirectStandardOutput "$env:RUNNER_TEMP\win-stdout.log"
+          Start-Sleep -Seconds 10
+          $app.Refresh()
+          if ($app.HasExited) {
+            Write-Host "STDOUT:"; Get-Content "$env:RUNNER_TEMP\win-stdout.log" -ErrorAction SilentlyContinue
+            Write-Host "STDERR:"; Get-Content "$env:RUNNER_TEMP\win-stderr.log" -ErrorAction SilentlyContinue
+            throw "blueguard-desktop exited early with code $($app.ExitCode)"
+          }
+          $wsMb = [math]::Round($app.WorkingSet64 / 1MB, 2)
+          $privMb = [math]::Round($app.PrivateMemorySize64 / 1MB, 2)
+          Write-Host "SMOKE_WIN_PASS pid=$($app.Id) alive_10s=true WorkingSet=${wsMb}MB PrivateBytes=${privMb}MB"
+          Stop-Process -Id $app.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          if (Test-Path "$env:RUNNER_TEMP\win-stderr.log") { Write-Host "STDERR:"; Get-Content "$env:RUNNER_TEMP\win-stderr.log" }
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -100,6 +134,44 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npx --prefix .. tauri build --bundles appimage
+
+      - name: Verify Linux AppImage ldd & 10s smoke launch
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends xvfb dbus-x11
+          APPIMAGE="$(find target/release/bundle/appimage -name '*.AppImage' | head -n 1)"
+          test -n "$APPIMAGE"
+          chmod +x "$APPIMAGE"
+          WORK="$(mktemp -d)"
+          cp "$APPIMAGE" "$WORK/app.AppImage"
+          (cd "$WORK" && ./app.AppImage --appimage-extract >/dev/null)
+          BIN="$(find "$WORK/squashfs-root/usr/bin" -maxdepth 1 -type f -executable | head -n 1)"
+          test -n "$BIN"
+          echo "Binary: $BIN ($(stat -c%s "$BIN") bytes)"
+          echo "--- ldd ---"
+          LDD_OUT="$(LD_LIBRARY_PATH="$WORK/squashfs-root/usr/lib" ldd "$BIN")"
+          echo "$LDD_OUT"
+          if echo "$LDD_OUT" | grep -q "not found"; then
+            echo "ERROR: Missing shared libraries detected!" >&2
+            exit 1
+          fi
+          echo "--- 10s xvfb smoke launch ---"
+          BLUEGUARD_DRY_RUN=1 APPIMAGE_EXTRACT_AND_RUN=1 dbus-run-session -- xvfb-run -a "$BIN" >"$WORK/stdout.log" 2>"$WORK/stderr.log" &
+          XVFB_PID=$!
+          sleep 10
+          APP_PID="$(pgrep -f "$BIN" | head -n 1 || true)"
+          if [ -z "$APP_PID" ] || ! kill -0 "$APP_PID" 2>/dev/null; then
+            echo "STDOUT:"; cat "$WORK/stdout.log" || true
+            echo "STDERR:"; cat "$WORK/stderr.log" || true
+            echo "ERROR: App binary exited or crashed within 10s!" >&2
+            exit 1
+          fi
+          RSS_KB="$(awk '/^VmRSS:/ {print $2}' "/proc/$APP_PID/status" 2>/dev/null || echo 0)"
+          RSS_MB="$(awk "BEGIN {printf \"%.2f\", $RSS_KB/1024}")"
+          echo "SMOKE_LINUX_PASS pid=$APP_PID alive_10s=true VmRSS=${RSS_MB}MB"
+          echo "STDERR:"; cat "$WORK/stderr.log" || true
+          kill "$APP_PID" "$XVFB_PID" 2>/dev/null || true
+          rm -rf "$WORK"
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
@@ -155,6 +227,7 @@ jobs:
             -t arm64-v8a \
             -o android/app/src/main/jniLibs \
             build --release \
+            --package blueguard-core \
             --manifest-path core/Cargo.toml
           test -f android/app/src/main/jniLibs/arm64-v8a/libblueguard_core.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libblueguard_core.so
@@ -173,6 +246,29 @@ jobs:
           else
             gradle :app:assembleRelease --no-daemon
           fi
+
+      - name: Verify APK structure, manifest, ELF deps & v1+v2+v3 signature
+        run: |
+          set -euo pipefail
+          APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
+          test -n "$APK"
+          echo "APK: $APK ($(stat -c%s "$APK") bytes)"
+          echo "--- unzip -l lib/ ---"
+          unzip -l "$APK" "lib/*"
+          echo "--- aapt2 dump badging ---"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
+          "$BUILD_TOOLS/aapt2" dump badging "$APK" | head -n 35
+          echo "--- aapt2 dump xmltree AndroidManifest.xml (services & permissions) ---"
+          "$BUILD_TOOLS/aapt2" dump xmltree "$APK" --file AndroidManifest.xml | grep -E "uses-permission|service|BIND_VPN_SERVICE|VpnService|MainActivity|BlueGuardVpnService" -C 1
+          echo "--- apksigner verify ---"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          echo "--- readelf -d libblueguard_core.so ---"
+          TMP_SO="$(mktemp -d)"
+          unzip -q "$APK" "lib/arm64-v8a/libblueguard_core.so" -d "$TMP_SO"
+          READELF="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -name 'llvm-readelf' | head -n 1)"
+          "$READELF" -d "$TMP_SO/lib/arm64-v8a/libblueguard_core.so" | grep -E "NEEDED|SONAME"
+          "$READELF" --dyn-syms "$TMP_SO/lib/arm64-v8a/libblueguard_core.so" | grep "Java_org_blueguard_vpn_core_NativeBridge_"
+          rm -rf "$TMP_SO"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4

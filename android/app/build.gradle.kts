@@ -26,6 +26,11 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+        }
         create("release") {
             val storePath = System.getenv("BLUEGUARD_KEYSTORE_PATH")
             if (!storePath.isNullOrBlank()) {
@@ -34,6 +39,9 @@ android {
                 keyAlias = System.getenv("BLUEGUARD_KEY_ALIAS")
                 keyPassword = System.getenv("BLUEGUARD_KEY_PASSWORD")
             }
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
         }
     }
 
