@@ -1,0 +1,392 @@
+package org.blueguard.vpn.vpn
+
+import android.net.Uri
+import android.util.Base64
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.blueguard.vpn.core.AppSettings
+import org.blueguard.vpn.core.ProtocolKind
+import org.blueguard.vpn.core.ServerNode
+
+object SingBoxConfigBuilder {
+    const val LOCAL_SOCKS_HOST = "127.0.0.1"
+    const val LOCAL_SOCKS_PORT = 10808
+
+    fun buildTProxyYaml(mtu: Int, blockIpv6: Boolean): String {
+        val sb = StringBuilder()
+        sb.appendLine("tunnel:")
+        sb.appendLine("  name: tun0")
+        sb.appendLine("  mtu: $mtu")
+        sb.appendLine("  multi-queue: false")
+        sb.appendLine("  ipv4: 10.8.0.2")
+        if (blockIpv6) {
+            sb.appendLine("  ipv6: 'fd00:4247::2'")
+        }
+        sb.appendLine("socks5:")
+        sb.appendLine("  port: $LOCAL_SOCKS_PORT")
+        sb.appendLine("  address: $LOCAL_SOCKS_HOST")
+        sb.appendLine("  udp: 'udp'")
+        sb.appendLine("misc:")
+        sb.appendLine("  task-stack-size: 81920")
+        sb.appendLine("  tcp-buffer-size: 65536")
+        sb.appendLine("  max-session-count: 0")
+        sb.appendLine("  connect-timeout: 5000")
+        sb.appendLine("  read-write-timeout: 60000")
+        sb.appendLine("  log-level: warn")
+        return sb.toString()
+    }
+
+    fun buildSingBoxConfig(node: ServerNode, settings: AppSettings): String {
+        val outbound = when (node.protocol) {
+            ProtocolKind.VLESS -> buildVlessOutbound(node)
+            ProtocolKind.SS -> buildShadowsocksOutbound(node)
+            ProtocolKind.WG -> buildWireGuardOutbound(node)
+            ProtocolKind.OVPN -> throw IllegalArgumentException(
+                "OpenVPN не поддерживается движком sing-box. Выберите VLESS, SS или WireGuard."
+            )
+        }
+
+        val dnsUrl = settings.dnsPrimary.trim().ifEmpty { "https://1.1.1.1/dns-query" }
+        val dnsHost = try {
+            Uri.parse(dnsUrl).host ?: "1.1.1.1"
+        } catch (_: Throwable) {
+            "1.1.1.1"
+        }
+        val useDoh = dnsUrl.startsWith("https://", ignoreCase = true)
+
+        val root = buildJsonObject {
+            put(
+                "log",
+                buildJsonObject {
+                    put("level", "warn")
+                    put("timestamp", true)
+                }
+            )
+            put(
+                "dns",
+                buildJsonObject {
+                    put(
+                        "servers",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("tag", "remote-dns")
+                                    if (useDoh) {
+                                        put("type", "https")
+                                        put("server", dnsHost)
+                                        put("path", "/dns-query")
+                                    } else {
+                                        put("type", "udp")
+                                        put("server", dnsHost.ifEmpty { "1.1.1.1" })
+                                    }
+                                    put("detour", "proxy")
+                                }
+                            )
+                            add(
+                                buildJsonObject {
+                                    put("tag", "local-dns")
+                                    put("type", "udp")
+                                    put("server", "1.1.1.1")
+                                }
+                            )
+                        }
+                    )
+                    put("strategy", if (settings.blockIpv6) "ipv4_only" else "prefer_ipv4")
+                }
+            )
+            put(
+                "inbounds",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "socks")
+                            put("tag", "socks-in")
+                            put("listen", LOCAL_SOCKS_HOST)
+                            put("listen_port", LOCAL_SOCKS_PORT)
+                        }
+                    )
+                }
+            )
+            put(
+                "outbounds",
+                buildJsonArray {
+                    add(outbound)
+                    add(
+                        buildJsonObject {
+                            put("type", "direct")
+                            put("tag", "direct")
+                        }
+                    )
+                }
+            )
+            put(
+                "route",
+                buildJsonObject {
+                    put(
+                        "rules",
+                        buildJsonArray {
+                            add(
+                                buildJsonObject {
+                                    put("ip_is_private", true)
+                                    put("outbound", "direct")
+                                }
+                            )
+                        }
+                    )
+                    put("final", "proxy")
+                }
+            )
+        }
+        return root.toString()
+    }
+
+    private fun buildVlessOutbound(node: ServerNode): JsonObject {
+        val raw = node.rawConfig.trim()
+        val uri = Uri.parse(raw)
+        val uuid = uri.userInfo?.trim().orEmpty()
+        require(uuid.isNotEmpty()) { "VLESS UUID отсутствует в конфиге сервера" }
+
+        val server = uri.host?.trim()?.removePrefix("[")?.removeSuffix("]")
+            ?.takeIf { it.isNotEmpty() } ?: node.host
+        val port = if (uri.port > 0) uri.port else node.port
+
+        val params = mutableMapOf<String, String>()
+        for (name in uri.queryParameterNames) {
+            val v = uri.getQueryParameter(name)
+            if (v != null) params[name.lowercase()] = v
+        }
+
+        val security = params["security"]?.lowercase().orEmpty()
+        val transportType = params["type"]?.lowercase().orEmpty()
+        val flow = params["flow"].orEmpty()
+        val sni = params["sni"]?.takeIf { it.isNotBlank() }
+            ?: params["host"]?.takeIf { it.isNotBlank() }
+            ?: server
+        val fp = params["fp"]?.takeIf { it.isNotBlank() } ?: "chrome"
+        val pbk = params["pbk"].orEmpty()
+        val sid = params["sid"].orEmpty()
+        val path = params["path"]?.takeIf { it.isNotBlank() } ?: "/"
+        val hostHeader = params["host"]?.takeIf { it.isNotBlank() } ?: sni
+        val alpnList = params["alpn"]
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            .orEmpty()
+
+        return buildJsonObject {
+            put("type", "vless")
+            put("tag", "proxy")
+            put("server", server)
+            put("server_port", port)
+            put("uuid", uuid)
+            if (flow.isNotBlank()) {
+                put("flow", flow)
+            }
+            if (security == "tls" || security == "reality") {
+                put(
+                    "tls",
+                    buildJsonObject {
+                        put("enabled", true)
+                        put("server_name", sni)
+                        if (alpnList.isNotEmpty()) {
+                            put(
+                                "alpn",
+                                JsonArray(alpnList.map { JsonPrimitive(it) })
+                            )
+                        }
+                        put(
+                            "utls",
+                            buildJsonObject {
+                                put("enabled", true)
+                                put("fingerprint", fp)
+                            }
+                        )
+                        if (security == "reality" && pbk.isNotBlank()) {
+                            put(
+                                "reality",
+                                buildJsonObject {
+                                    put("enabled", true)
+                                    put("public_key", pbk)
+                                    put("short_id", sid)
+                                }
+                            )
+                        }
+                    }
+                )
+            }
+            when (transportType) {
+                "ws" -> {
+                    put(
+                        "transport",
+                        buildJsonObject {
+                            put("type", "ws")
+                            put("path", path)
+                            put(
+                                "headers",
+                                buildJsonObject {
+                                    put("Host", hostHeader)
+                                }
+                            )
+                        }
+                    )
+                }
+
+                "grpc" -> {
+                    val serviceName = params["servicename"] ?: params["path"].orEmpty()
+                    put(
+                        "transport",
+                        buildJsonObject {
+                            put("type", "grpc")
+                            put("service_name", serviceName)
+                        }
+                    )
+                }
+
+                "http", "xhttp" -> {
+                    put(
+                        "transport",
+                        buildJsonObject {
+                            put("type", "http")
+                            put("path", path)
+                            put("host", buildJsonArray { add(JsonPrimitive(hostHeader)) })
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun buildShadowsocksOutbound(node: ServerNode): JsonObject {
+        val raw = node.rawConfig.trim()
+        require(raw.startsWith("ss://", ignoreCase = true)) { "Неверный формат Shadowsocks URI" }
+        val withoutScheme = raw.substring(5)
+        val noFragment = withoutScheme.substringBefore('#')
+        val authority = noFragment.substringBefore('?').trimEnd('/')
+
+        val method: String
+        val password: String
+        val server: String
+        val port: Int
+
+        if (authority.contains('@')) {
+            val userinfo = authority.substringBeforeLast('@')
+            val hostport = authority.substringAfterLast('@')
+            val decoded = decodeBase64Flexible(userinfo) ?: userinfo
+            val sep = decoded.indexOf(':')
+            require(sep > 0) { "Неверные данные авторизации Shadowsocks" }
+            method = decoded.substring(0, sep).trim()
+            password = decoded.substring(sep + 1)
+            val hp = splitHostPort(hostport)
+            server = hp.first
+            port = hp.second
+        } else {
+            val decoded = decodeBase64Flexible(authority)
+                ?: throw IllegalArgumentException("Ошибка декодирования Shadowsocks base64")
+            val creds = decoded.substringBeforeLast('@')
+            val hostport = decoded.substringAfterLast('@')
+            val sep = creds.indexOf(':')
+            require(sep > 0) { "Неверные данные авторизации Shadowsocks" }
+            method = creds.substring(0, sep).trim()
+            password = creds.substring(sep + 1)
+            val hp = splitHostPort(hostport)
+            server = hp.first
+            port = hp.second
+        }
+
+        return buildJsonObject {
+            put("type", "shadowsocks")
+            put("tag", "proxy")
+            put("server", server)
+            put("server_port", port)
+            put("method", method)
+            put("password", password)
+        }
+    }
+
+    private fun buildWireGuardOutbound(node: ServerNode): JsonObject {
+        var section = ""
+        var privKey = ""
+        var pubKey = ""
+        var psk = ""
+        var address = "10.0.0.2/32"
+        var endpoint = "${node.host}:${node.port}"
+        var mtu = 1280
+
+        for (rawLine in node.rawConfig.lines()) {
+            val line = rawLine.substringBefore('#').substringBefore(';').trim()
+            if (line.isEmpty()) continue
+            if (line.equals("[Interface]", ignoreCase = true)) {
+                section = "interface"
+                continue
+            }
+            if (line.equals("[Peer]", ignoreCase = true)) {
+                section = "peer"
+                continue
+            }
+            val eq = line.indexOf('=')
+            if (eq <= 0) continue
+            val k = line.substring(0, eq).trim().lowercase()
+            val v = line.substring(eq + 1).trim()
+            when (section to k) {
+                "interface" to "privatekey" -> privKey = v
+                "interface" to "address" -> address = v.split(",").first().trim()
+                "interface" to "mtu" -> mtu = v.toIntOrNull() ?: mtu
+                "peer" to "publickey" -> pubKey = v
+                "peer" to "presharedkey" -> psk = v
+                "peer" to "endpoint" -> endpoint = v
+            }
+        }
+        val hp = splitHostPort(endpoint)
+        return buildJsonObject {
+            put("type", "wireguard")
+            put("tag", "proxy")
+            put("server", hp.first)
+            put("server_port", hp.second)
+            put("local_address", buildJsonArray { add(JsonPrimitive(address)) })
+            put("private_key", privKey)
+            put("peer_public_key", pubKey)
+            if (psk.isNotBlank()) put("pre_shared_key", psk)
+            put("mtu", mtu)
+        }
+    }
+
+    private fun splitHostPort(hostPort: String): Pair<String, Int> {
+        val trimmed = hostPort.trim()
+        return if (trimmed.startsWith("[")) {
+            val endBracket = trimmed.indexOf("]:")
+            require(endBracket > 0) { "Неверный IPv6 endpoint: $trimmed" }
+            val host = trimmed.substring(1, endBracket)
+            val port = trimmed.substring(endBracket + 2).toInt()
+            host to port
+        } else {
+            val colon = trimmed.lastIndexOf(':')
+            require(colon > 0) { "Неверный endpoint: $trimmed" }
+            val host = trimmed.substring(0, colon)
+            val port = trimmed.substring(colon + 1).toInt()
+            host to port
+        }
+    }
+
+    private fun decodeBase64Flexible(input: String): String? {
+        val compact = input.filterNot { it.isWhitespace() }
+        val flags = listOf(
+            Base64.DEFAULT,
+            Base64.NO_WRAP,
+            Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
+            Base64.URL_SAFE or Base64.NO_WRAP
+        )
+        for (f in flags) {
+            try {
+                val bytes = Base64.decode(compact, f)
+                val s = String(bytes, Charsets.UTF_8)
+                if (s.contains(':')) return s
+            } catch (_: IllegalArgumentException) {
+            }
+        }
+        return null
+    }
+}

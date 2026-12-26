@@ -24,6 +24,7 @@ import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.TunnelSnapshot
 import org.blueguard.vpn.core.TunnelStatus
 import org.blueguard.vpn.core.extractNativeError
+import org.blueguard.vpn.vpn.VpnRuntimeState
 
 data class VpnUiState(
     val engineReady: Boolean = false,
@@ -54,6 +55,33 @@ class VpnViewModel : ViewModel() {
 
     init {
         startStatsLoop()
+        observeVpnRuntime()
+    }
+
+    private fun observeVpnRuntime() {
+        viewModelScope.launch {
+            VpnRuntimeState.state.collect { live ->
+                _uiState.update { current ->
+                    val merged = current.snapshot.copy(
+                        status = live.status,
+                        activeServer = live.activeServer ?: current.snapshot.activeServer,
+                        txBps = live.txBps,
+                        rxBps = live.rxBps,
+                        txTotalBytes = live.txTotalBytes,
+                        rxTotalBytes = live.rxTotalBytes,
+                        uptimeSecs = live.uptimeSecs
+                    )
+                    current.copy(
+                        snapshot = merged,
+                        errorMessage = if (live.status is TunnelStatus.Error) {
+                            live.errorMessage
+                        } else {
+                            current.errorMessage
+                        }
+                    )
+                }
+            }
+        }
     }
 
     fun initialize(dbPath: String) {
@@ -139,9 +167,27 @@ class VpnViewModel : ViewModel() {
                     null
                 }
                 _uiState.update { current ->
+                    val live = VpnRuntimeState.state.value
+                    val liveActive = live.status is TunnelStatus.Connected ||
+                        live.status is TunnelStatus.Connecting ||
+                        live.status is TunnelStatus.Reconnecting
+                    val baseSnap = snap ?: current.snapshot
+                    val effectiveSnap = if (liveActive) {
+                        baseSnap.copy(
+                            status = live.status,
+                            activeServer = live.activeServer ?: baseSnap.activeServer,
+                            txBps = live.txBps,
+                            rxBps = live.rxBps,
+                            txTotalBytes = live.txTotalBytes,
+                            rxTotalBytes = live.rxTotalBytes,
+                            uptimeSecs = live.uptimeSecs
+                        )
+                    } else {
+                        baseSnap
+                    }
                     current.copy(
                         ramMb = if (measuredRam > 0f) measuredRam else current.ramMb,
-                        snapshot = snap ?: current.snapshot
+                        snapshot = effectiveSnap
                     )
                 }
                 delay(STATS_INTERVAL_MS)

@@ -5,6 +5,13 @@
     *;
 }
 
+# Keep hev-socks5-tunnel JNI bridge intact for RegisterNatives.
+-keep class hev.htproxy.TProxyService {
+    native <methods>;
+    static <methods>;
+    *;
+}
+
 # Keep Kotlinx Serialization generated serializers and annotated models.
 -keepattributes *Annotation*, InnerClasses, Signature
 -dontnote kotlinx.serialization.AnnotationsKt
