@@ -26,57 +26,33 @@ const USER_AGENT: &str = "BlueGuardVPN/0.1 (rustls; cross-platform)";
 const MAX_FEED_NODES_PER_LIST: usize = 120;
 const MAX_VPNGATE_NODES: usize = 80;
 
-/// Verified free public nodes (Europe & Americas) sampled from open community feeds
-/// and TCP-probed live so first-run users immediately see EU/US regions.
+/// End-to-end sing-box 1.14.11 verified free public nodes (HTTP 204 tested)
+/// so first-run users immediately see fast, working EU/US servers.
 pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
     let entries: &[(&str, &str, &str, &str, u32, &str)] = &[
         (
-            "NL",
-            "Netherlands",
-            "Amsterdam",
-            "Нидерланды · Amsterdam",
-            134,
-            "vless://04969b01-ac6a-4056-b5cd-852ccf45f100@104.16.63.239:80?security=none&allowInsecure=0&encryption=none&type=ws&host=netherlands.vipserver14.workers.dev&path=/?ed=2048#Netherlands%20Amsterdam",
+            "US",
+            "United States",
+            "New York",
+            "США · New York (VLESS)",
+            132,
+            "vless://055a1ce8-2a16-4a0d-a2c2-22826c9b2413@47.253.226.114:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.cloudflare.com&fp=chrome&security=reality&pbk=Svl81isn16RPAFnjtmYw7A6TPnsEPLHuYYaJht65Rzc&sid=#United%20States%20New%20York",
         ),
         (
             "FR",
             "France",
             "Paris",
             "Франция · Paris",
-            107,
+            503,
             "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6K1N3dXdzN212UjRwYkE2alhRTUQyak5QZzBBOXhYL096dSthSFlUTWR2Zz0@13.38.103.224:443#France%20Paris",
-        ),
-        (
-            "DE",
-            "Germany",
-            "Frankfurt",
-            "Германия · Frankfurt",
-            277,
-            "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6OHlPM0FOV2VmdXVHczFsUktYRUNRQTFGRWh4bFdGVjJwcFFNY0JhWm81WT0=@47.254.144.142:443#Germany%20Frankfurt",
-        ),
-        (
-            "US",
-            "United States",
-            "New York",
-            "США · New York (VLESS)",
-            172,
-            "vless://055a1ce8-2a16-4a0d-a2c2-22826c9b2413@47.253.226.114:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.cloudflare.com&fp=chrome&security=reality&pbk=Svl81isn16RPAFnjtmYw7A6TPnsEPLHuYYaJht65Rzc&sid=#United%20States%20New%20York",
         ),
         (
             "US",
             "United States",
             "New York",
             "США · New York (SS)",
-            178,
+            786,
             "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpRQ1hEeHVEbFRUTUQ3anRnSFVqSW9q@193.29.139.212:8080#United%20States%20New%20York%20SS",
-        ),
-        (
-            "CA",
-            "Canada",
-            "Toronto",
-            "Канада · Toronto (SS)",
-            451,
-            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTozaDNoYjJncHRxejZzdXl0@198.100.154.175:8080#Canada%20Toronto%20SS",
         ),
     ];
 
@@ -1085,7 +1061,7 @@ AllowedIPs = 0.0.0.0/0
     #[test]
     fn bootstrap_eu_us_nodes_parse_cleanly() {
         let nodes = default_bootstrap_nodes();
-        assert_eq!(nodes.len(), 6);
+        assert_eq!(nodes.len(), 3);
         let eu = nodes
             .iter()
             .filter(|n| matches!(n.country_code.as_str(), "NL" | "FR" | "DE"))
@@ -1094,7 +1070,7 @@ AllowedIPs = 0.0.0.0/0
             .iter()
             .filter(|n| matches!(n.country_code.as_str(), "US" | "CA"))
             .count();
-        assert_eq!(eu, 3);
-        assert_eq!(americas, 3);
+        assert_eq!(eu, 1);
+        assert_eq!(americas, 2);
     }
 }
