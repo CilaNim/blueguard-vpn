@@ -201,30 +201,6 @@ private fun PowerButtonWithPulse(
     isError: Boolean,
     onClick: () -> Unit
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "vpn_pulse")
-    val pulseA by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse_a"
-    )
-    val pulseB by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(
-                durationMillis = 1900,
-                delayMillis = 950,
-                easing = FastOutSlowInEasing
-            ),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "pulse_b"
-    )
-
     val buttonFill = when {
         isConnected -> BlueGuardColors.Primary
         isConnecting -> BlueGuardColors.PrimaryDark
@@ -246,7 +222,38 @@ private fun PowerButtonWithPulse(
         modifier = Modifier.size(252.dp),
         contentAlignment = Alignment.Center
     ) {
-        if (isConnected || isConnecting) {
+        // Run pulse animations ONLY while Connected/Connecting (0 GPU/CPU frames when idle)
+        val activePulse = if (isConnected || isConnecting) {
+            val infiniteTransition = rememberInfiniteTransition(label = "vpn_pulse")
+            val a by infiniteTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1900, easing = FastOutSlowInEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "pulse_a"
+            )
+            val b by infiniteTransition.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(
+                        durationMillis = 1900,
+                        delayMillis = 950,
+                        easing = FastOutSlowInEasing
+                    ),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "pulse_b"
+            )
+            a to b
+        } else {
+            null
+        }
+
+        if (activePulse != null) {
+            val (pulseA, pulseB) = activePulse
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val baseRadius = size.minDimension * 0.34f
                 val maxExpand = size.minDimension * 0.16f
@@ -292,7 +299,8 @@ private fun PowerButtonWithPulse(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            if (isConnected) {
+            if (isConnected && activePulse != null) {
+                val pulseA = activePulse.first
                 Canvas(modifier = Modifier.size(156.dp)) {
                     val pulseAlpha = (1f - pulseA).coerceIn(0f, 1f) * 0.5f
                     drawCircle(

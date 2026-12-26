@@ -607,6 +607,8 @@ class BlueGuardVpnService : VpnService() {
         var pausedForPaymentPkg: String? = null
         var lastStatsAt = SystemClock.elapsedRealtime()
         var lastDiagAt = lastStatsAt
+        var lastNotifText = "Защищено · ↑ 0 Б/с  ↓ 0 Б/с"
+        val powerManager = getSystemService(POWER_SERVICE) as? android.os.PowerManager
 
         // Real non-blocking end-to-end HTTP 204 health check via local SOCKS5 proxy
         // + self-healing auto-switch to direct encrypted AdGuard DoH if proxy stalls DNS.
@@ -644,16 +646,22 @@ class BlueGuardVpnService : VpnService() {
         }
 
         while (serviceScope.isActive && !userDisconnectRequested) {
-            delay(FG_POLL_INTERVAL_MS)
-
-            // Detect foreground user-selected bypass apps every 500ms (only when enabled & Usage Access granted)
+            val screenOn = powerManager?.isInteractive ?: true
             val autoPauseOn = PaymentApps.isAutoPauseEnabled(this)
             val selectedBypassApps = if (autoPauseOn) {
                 PaymentApps.getSelectedBypassApps(this)
             } else {
                 emptySet()
             }
-            val fgPkg = if (autoPauseOn && selectedBypassApps.isNotEmpty()) {
+            val pollDelayMs = when {
+                !screenOn -> SCREEN_OFF_POLL_INTERVAL_MS
+                autoPauseOn && selectedBypassApps.isNotEmpty() -> FG_POLL_INTERVAL_MS
+                else -> IDLE_POLL_INTERVAL_MS
+            }
+            delay(pollDelayMs)
+
+            // Skip UsageStats polling when screen is off or auto-pause has no selected apps
+            val fgPkg = if (screenOn && autoPauseOn && selectedBypassApps.isNotEmpty()) {
                 PaymentApps.getForegroundPackage(this)
             } else {
                 null
@@ -708,7 +716,8 @@ class BlueGuardVpnService : VpnService() {
             }
 
             val now = SystemClock.elapsedRealtime()
-            if (now - lastStatsAt < STATS_POLL_INTERVAL_MS) {
+            val statsInterval = if (screenOn) STATS_POLL_INTERVAL_MS else SCREEN_OFF_POLL_INTERVAL_MS
+            if (now - lastStatsAt < statsInterval) {
                 continue
             }
             lastStatsAt = now
@@ -730,7 +739,9 @@ class BlueGuardVpnService : VpnService() {
             lastTx = txTotal
             lastRx = rxTotal
             lastCheckAt = now
-            if (now - lastDiagAt >= 10_000L) {
+            val hasTraffic = txBps > 0L || rxBps > 0L
+            val diagInterval = if (hasTraffic) DIAG_ACTIVE_INTERVAL_MS else DIAG_IDLE_INTERVAL_MS
+            if (now - lastDiagAt >= diagInterval) {
                 lastDiagAt = now
                 VpnDiagnostics.log(
                     this,
@@ -748,10 +759,17 @@ class BlueGuardVpnService : VpnService() {
                 rxTotalBytes = rxTotal,
                 uptimeSecs = uptimeSecs
             )
-            updateNotification(
-                title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
-                text = "Защищено · ↑ ${formatSpeed(txBps)}  ↓ ${formatSpeed(rxBps)}"
-            )
+            // Skip redundant NotificationManager IPC when screen is off or text didn't change
+            if (screenOn) {
+                val nextText = "Защищено · ↑ ${formatSpeed(txBps)}  ↓ ${formatSpeed(rxBps)}"
+                if (nextText != lastNotifText) {
+                    lastNotifText = nextText
+                    updateNotification(
+                        title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
+                        text = nextText
+                    )
+                }
+            }
         }
         return MonitorOutcome.STOPPED
     }
@@ -1337,7 +1355,11 @@ class BlueGuardVpnService : VpnService() {
         private const val DNS_QUAD9_IP = "9.9.9.9"
         private const val NOTIFICATION_BLUE = 0xFF0F52BA.toInt()
         private const val STATS_POLL_INTERVAL_MS = 2000L
-        private const val FG_POLL_INTERVAL_MS = 500L
+        private const val FG_POLL_INTERVAL_MS = 1000L
+        private const val IDLE_POLL_INTERVAL_MS = 3000L
+        private const val SCREEN_OFF_POLL_INTERVAL_MS = 5000L
+        private const val DIAG_ACTIVE_INTERVAL_MS = 10_000L
+        private const val DIAG_IDLE_INTERVAL_MS = 60_000L
         private const val PROCESS_STOP_WAIT_MS = 500L
         private const val NETWORK_DEBOUNCE_MS = 1200L
         private const val NETWORK_LOST_DEBOUNCE_MS = 1500L

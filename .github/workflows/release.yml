@@ -215,8 +215,8 @@ jobs:
                 "method": "aes-256-gcm",
                 "password": "test-password",
                 "connect_timeout": "10s",
-                "tcp_keep_alive": "60s",
-                "tcp_keep_alive_interval": "30s",
+                "tcp_keep_alive": "120s",
+                "tcp_keep_alive_interval": "45s",
                 "udp_fragment": true
               },
               { "type": "direct", "tag": "direct" }
@@ -279,8 +279,8 @@ jobs:
                 "server_port": 443,
                 "uuid": "055a1ce8-2a16-4a0d-a2c2-22826c9b2413",
                 "connect_timeout": "10s",
-                "tcp_keep_alive": "60s",
-                "tcp_keep_alive_interval": "30s",
+                "tcp_keep_alive": "120s",
+                "tcp_keep_alive_interval": "45s",
                 "udp_fragment": true,
                 "flow": "xtls-rprx-vision",
                 "tls": {

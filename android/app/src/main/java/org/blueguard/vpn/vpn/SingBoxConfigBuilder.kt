@@ -400,8 +400,8 @@ object SingBoxConfigBuilder {
             put("server_port", port)
             put("uuid", uuid)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "60s")
-            put("tcp_keep_alive_interval", "30s")
+            put("tcp_keep_alive", "120s")
+            put("tcp_keep_alive_interval", "45s")
             put("udp_fragment", true)
             if (flow.isNotBlank()) {
                 put("flow", flow)
@@ -533,8 +533,8 @@ object SingBoxConfigBuilder {
             put("method", method)
             put("password", password)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "60s")
-            put("tcp_keep_alive_interval", "30s")
+            put("tcp_keep_alive", "120s")
+            put("tcp_keep_alive_interval", "45s")
             put("udp_fragment", true)
         }
     }

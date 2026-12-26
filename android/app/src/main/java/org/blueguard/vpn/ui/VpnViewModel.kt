@@ -171,8 +171,15 @@ class VpnViewModel : ViewModel() {
 
     private fun startStatsLoop() {
         viewModelScope.launch {
+            var tick = 0
             while (isActive) {
-                val measuredRam = withContext(Dispatchers.Default) { readProcessRamMb() }
+                // Sample expensive kernel Debug.getMemoryInfo() every 5th tick (~10s active / ~20s idle)
+                val measuredRam = if (tick % 5 == 0) {
+                    withContext(Dispatchers.Default) { readProcessRamMb() }
+                } else {
+                    0f
+                }
+                tick++
                 val snap = if (_uiState.value.engineReady) {
                     try {
                         withContext(Dispatchers.IO) { fetchSnapshotInternal() }
@@ -209,7 +216,8 @@ class VpnViewModel : ViewModel() {
                         snapshot = effectiveSnap
                     )
                 }
-                delay(STATS_INTERVAL_MS)
+                val isConnected = VpnRuntimeState.state.value.status is TunnelStatus.Connected
+                delay(if (isConnected) STATS_INTERVAL_MS else STATS_INTERVAL_MS * 2L)
             }
         }
     }

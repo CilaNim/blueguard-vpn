@@ -128,6 +128,12 @@ object PaymentApps {
     private var cachedAppLabels: Map<String, String> = emptyMap()
 
     @Volatile
+    private var cachedSelectedApps: Set<String>? = null
+
+    @Volatile
+    private var cachedAutoPauseEnabled: Boolean? = null
+
+    @Volatile
     private var lastForegroundPkg: String? = null
 
     @Volatile
@@ -143,10 +149,15 @@ object PaymentApps {
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun isAutoPauseEnabled(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_AUTO_PAUSE_ENABLED, true)
+    fun isAutoPauseEnabled(context: Context): Boolean {
+        cachedAutoPauseEnabled?.let { return it }
+        val value = prefs(context).getBoolean(KEY_AUTO_PAUSE_ENABLED, true)
+        cachedAutoPauseEnabled = value
+        return value
+    }
 
     fun setAutoPauseEnabled(context: Context, enabled: Boolean) {
+        cachedAutoPauseEnabled = enabled
         prefs(context).edit().putBoolean(KEY_AUTO_PAUSE_ENABLED, enabled).apply()
     }
 
@@ -167,6 +178,7 @@ object PaymentApps {
      * that are actually installed on this device.
      */
     fun getSelectedBypassApps(context: Context): Set<String> {
+        cachedSelectedApps?.let { return it }
         val p = prefs(context)
         val selfPkg = context.packageName
         if (!p.getBoolean(KEY_INITIALIZED, false)) {
@@ -178,16 +190,21 @@ object PaymentApps {
                 .putBoolean(KEY_INITIALIZED, true)
                 .putStringSet(KEY_SELECTED_APPS, installedKnown)
                 .apply()
-            return installedKnown - selfPkg
+            val seeded = installedKnown - selfPkg
+            cachedSelectedApps = seeded
+            return seeded
         }
-        return (p.getStringSet(KEY_SELECTED_APPS, emptySet()) ?: emptySet())
+        val loaded = (p.getStringSet(KEY_SELECTED_APPS, emptySet()) ?: emptySet())
             .filter { it.isNotBlank() && it != selfPkg }
             .toSet()
+        cachedSelectedApps = loaded
+        return loaded
     }
 
     fun saveSelectedBypassApps(context: Context, packages: Set<String>) {
         val selfPkg = context.packageName
         val cleaned = packages.map { it.trim() }.filter { it.isNotEmpty() && it != selfPkg }.toSet()
+        cachedSelectedApps = cleaned
         prefs(context).edit()
             .putBoolean(KEY_INITIALIZED, true)
             .putStringSet(KEY_SELECTED_APPS, cleaned)
