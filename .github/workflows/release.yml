@@ -254,3 +254,40 @@ jobs:
         with:
           generate_release_notes: true
           files: dist/*
+
+      - name: Send release builds to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -z "${TELEGRAM_BOT_TOKEN}" ] || [ -z "${TELEGRAM_CHAT_ID}" ]; then
+            echo "TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is not set — skipping Telegram delivery."
+            exit 0
+          fi
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          REL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          APK_FILE="$(find dist -maxdepth 1 -type f -name '*.apk' | head -n 1)"
+          EXE_FILE="$(find dist -maxdepth 1 -type f -name '*.exe' | head -n 1)"
+          MSG="BlueGuard VPN ${TAG} (${SHORT_SHA})%0AСборка Windows + Android готова.%0AРелиз: ${REL_URL}"
+
+          curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d "chat_id=${TELEGRAM_CHAT_ID}" \
+            -d "text=${MSG}" >/dev/null
+
+          for f in "$APK_FILE" "$EXE_FILE" "dist/SHA256SUMS.txt"; do
+            if [ -n "$f" ] && [ -f "$f" ]; then
+              SIZE_BYTES="$(stat -c%s "$f")"
+              NAME="$(basename "$f")"
+              if [ "$SIZE_BYTES" -le 50331648 ]; then
+                echo "Sending $NAME ($SIZE_BYTES bytes) to Telegram..."
+                curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+                  -F "chat_id=${TELEGRAM_CHAT_ID}" \
+                  -F "document=@${f}" \
+                  -F "caption=BlueGuard VPN ${TAG} — ${NAME}" >/dev/null
+              else
+                echo "Skipping $NAME ($SIZE_BYTES bytes > 48 MB Telegram Bot API limit); download from $REL_URL"
+              fi
+            fi
+          done
