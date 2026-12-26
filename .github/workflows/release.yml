@@ -396,8 +396,28 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Decode permanent release keystore (if configured)
+        env:
+          BLUEGUARD_KEYSTORE_BASE64: ${{ secrets.BLUEGUARD_KEYSTORE_BASE64 }}
+          BLUEGUARD_KEYSTORE_PASSWORD: ${{ secrets.BLUEGUARD_KEYSTORE_PASSWORD }}
+          BLUEGUARD_KEY_ALIAS: ${{ secrets.BLUEGUARD_KEY_ALIAS }}
+          BLUEGUARD_KEY_PASSWORD: ${{ secrets.BLUEGUARD_KEY_PASSWORD }}
+        run: |
+          if [ -n "${BLUEGUARD_KEYSTORE_BASE64:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/blueguard-release.jks"
+            printf '%s' "${BLUEGUARD_KEYSTORE_BASE64}" | base64 -d > "${KS_PATH}"
+            echo "BLUEGUARD_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+            echo "Permanent release keystore decoded for in-place APK updates."
+          else
+            echo "No BLUEGUARD_KEYSTORE_BASE64 secret set — falling back to ephemeral debug.keystore."
+          fi
+
       - name: Assemble Android release APK
         working-directory: android
+        env:
+          BLUEGUARD_KEYSTORE_PASSWORD: ${{ secrets.BLUEGUARD_KEYSTORE_PASSWORD }}
+          BLUEGUARD_KEY_ALIAS: ${{ secrets.BLUEGUARD_KEY_ALIAS }}
+          BLUEGUARD_KEY_PASSWORD: ${{ secrets.BLUEGUARD_KEY_PASSWORD }}
         run: |
           if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
             chmod +x gradlew
