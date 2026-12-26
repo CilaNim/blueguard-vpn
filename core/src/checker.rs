@@ -228,11 +228,10 @@ async fn send_progress(
     let Some(sender) = tx else {
         return;
     };
-    let percent = if total == 0 {
-        100
-    } else {
-        ((checked.saturating_mul(100)) / total).min(100) as u8
-    };
+    let percent = checked
+        .saturating_mul(100)
+        .checked_div(total)
+        .map_or(100, |p| p.min(100) as u8);
     let _ = sender.try_send(RefreshProgress {
         stage: stage.to_string(),
         fetched,

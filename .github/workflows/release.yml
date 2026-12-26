@@ -191,12 +191,16 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          path: dist
+          path: raw-dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
-        working-directory: dist
-        run: sha256sum * > SHA256SUMS.txt
+      - name: Flatten artifacts and generate SHA-256 checksums
+        run: |
+          mkdir -p dist
+          find raw-dist -type f -exec cp -v {} dist/ \;
+          ls -lh dist/
+          cd dist && sha256sum * > SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
 
       - name: Attach artifacts to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
