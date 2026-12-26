@@ -53,7 +53,7 @@ jobs:
           echo "Text message sent to Telegram."
 
           cd dist
-          for NAME in *.apk *.exe SHA256SUMS.txt; do
+          for NAME in *.apk *.exe; do
             if [ -f "$NAME" ]; then
               chmod a+r "$NAME" || true
               SIZE_BYTES="$(stat -c%s "$NAME")"

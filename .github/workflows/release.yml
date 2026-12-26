@@ -351,7 +351,7 @@ jobs:
             --data-urlencode "disable_web_page_preview=true" >/dev/null
 
           cd dist
-          for NAME in *.apk *.exe SHA256SUMS.txt; do
+          for NAME in *.apk *.exe; do
             if [ -f "$NAME" ]; then
               chmod a+r "$NAME" || true
               SIZE_BYTES="$(stat -c%s "$NAME")"
