@@ -612,10 +612,15 @@ class BlueGuardVpnService : VpnService() {
         // + self-healing auto-switch to direct encrypted AdGuard DoH if proxy stalls DNS.
         if (node.protocol != ProtocolKind.OpenVpn) {
             val usedDirectDns = PaymentApps.isDirectDnsFallbackEnabled(this) || autoDirectDnsForSession
+            val expectedProc = singBoxProcess
             serviceScope.launch {
                 val probe = runSocksHealthCheck()
+                // Ignore probes interrupted by disconnect, payment auto-pause, or a restarted process
+                if (pausedForPayment || userDisconnectRequested || singBoxProcess !== expectedProc || expectedProc?.isAlive != true) {
+                    return@launch
+                }
                 VpnDiagnostics.log(this@BlueGuardVpnService, "PROBE", probe.summary)
-                if (!probe.ok && !userDisconnectRequested && singBoxProcess?.isAlive == true) {
+                if (!probe.ok) {
                     if (!usedDirectDns && !autoDirectDnsForSession) {
                         autoDirectDnsForSession = true
                         autoDnsFallbackPending.set(true)
