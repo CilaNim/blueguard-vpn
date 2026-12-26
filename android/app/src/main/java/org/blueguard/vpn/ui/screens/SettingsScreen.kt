@@ -40,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import org.blueguard.vpn.core.AppSettings
@@ -47,6 +48,7 @@ import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.ui.VpnUiState
 import org.blueguard.vpn.ui.theme.BlueGuardColors
+import org.blueguard.vpn.vpn.PaymentApps
 
 @Composable
 fun SettingsScreen(
@@ -318,6 +320,40 @@ fun SettingsScreen(
                     ) {
                         Text(text = "Очистить логи")
                     }
+                }
+            }
+        }
+
+        item {
+            val ctx = LocalContext.current
+            val usageGranted = PaymentApps.hasUsageStatsPermission(ctx)
+            SettingsCard(title = "Банки, Тулпар и бонусы") {
+                Text(
+                    text = if (usageGranted) {
+                        "Отслеживание активно: VPN ставится на паузу при открытии банков, Тулпар и бонусных приложений и включается обратно при выходе."
+                    } else {
+                        "Исключение банков и Тулпар из туннеля уже работает. Выдайте доступ к статистике использования, чтобы VPN автоматически ставился на паузу."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = { PaymentApps.openUsageStatsSettings(ctx) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, BlueGuardColors.Primary),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = BlueGuardColors.Primary
+                    )
+                ) {
+                    Text(
+                        text = if (usageGranted) {
+                            "Открыть настройки доступа"
+                        } else {
+                            "Разрешить отслеживание приложений"
+                        }
+                    )
                 }
             }
         }

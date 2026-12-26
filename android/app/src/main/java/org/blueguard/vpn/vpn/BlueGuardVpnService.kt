@@ -347,6 +347,10 @@ class BlueGuardVpnService : VpnService() {
             applySplitTunneling(builder, settings.splitExcludedApps)
         }
 
+        // Always exclude KG banking, Tulpar transit, wallet, and store bonus/loyalty apps
+        // so payments work directly with zero latency and no VPN anti-fraud blocks.
+        applySplitTunneling(builder, PaymentApps.findInstalledPaymentPackages(this).toList())
+
         return builder.establish()
     }
 
@@ -369,8 +373,37 @@ class BlueGuardVpnService : VpnService() {
             text = "Защищено · ↑ 0 Б/с  ↓ 0 Б/с"
         )
 
+        var pausedForPaymentPkg: String? = null
         while (serviceScope.isActive && !userDisconnectRequested) {
             delay(STATS_POLL_INTERVAL_MS)
+
+            // Detect foreground payment/bank/Tulpar/bonus apps (when Usage Access is granted)
+            val fgPkg = PaymentApps.getForegroundPackage(this)
+            if (fgPkg != null && fgPkg != packageName) {
+                if (PaymentApps.isPaymentOrBonusApp(fgPkg)) {
+                    if (pausedForPaymentPkg != fgPkg) {
+                        pausedForPaymentPkg = fgPkg
+                        stopAllEngines()
+                        VpnRuntimeState.setReconnecting(node, "Пауза для приложения оплаты")
+                        updateNotification(
+                            title = "BlueGuard · Пауза (оплата)",
+                            text = "VPN приостановлен пока открыт банк / Тулпар / бонусы"
+                        )
+                    }
+                    continue
+                } else if (pausedForPaymentPkg != null) {
+                    // User left the payment app — resume VPN tunnel cleanly
+                    pausedForPaymentPkg = null
+                    updateNotification(
+                        title = "BlueGuard · ${node.countryName}",
+                        text = "Возобновление VPN..."
+                    )
+                    break
+                }
+            }
+            if (pausedForPaymentPkg != null) {
+                continue
+            }
 
             val procAlive = if (node.protocol == ProtocolKind.OpenVpn) {
                 true

@@ -32,7 +32,7 @@ object SingBoxConfigBuilder {
         sb.appendLine("  udp: 'udp'")
         sb.appendLine("misc:")
         sb.appendLine("  task-stack-size: 131072")
-        sb.appendLine("  tcp-buffer-size: 524288")
+        sb.appendLine("  tcp-buffer-size: 262144")
         sb.appendLine("  max-session-count: 0")
         sb.appendLine("  connect-timeout: 10000")
         sb.appendLine("  read-write-timeout: 300000")
@@ -84,7 +84,7 @@ object SingBoxConfigBuilder {
                                         put("type", "udp")
                                         put("server", dnsHost.ifEmpty { "1.1.1.1" })
                                     }
-                                    put("detour", "proxy")
+                                    put("detour", "direct")
                                 }
                             )
                             add(
@@ -148,6 +148,20 @@ object SingBoxConfigBuilder {
                                     put("outbound", "direct")
                                 }
                             )
+                            add(
+                                buildJsonObject {
+                                    put("domain_suffix", buildJsonArray { add(JsonPrimitive(".kg")) })
+                                    put("outbound", "direct")
+                                }
+                            )
+                            if (settings.blockIpv6) {
+                                add(
+                                    buildJsonObject {
+                                        put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
+                                        put("action", "reject")
+                                    }
+                                )
+                            }
                         }
                     )
                     put("final", "proxy")
