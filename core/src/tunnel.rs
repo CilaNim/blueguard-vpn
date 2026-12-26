@@ -20,7 +20,7 @@ use crate::models::{
     AppSettings, CoreError, DnsProtocol, ProtocolKind, ServerNode, TunnelSnapshot, TunnelStatus,
 };
 
-const PACKET_BUF_SIZE: usize = 2048;
+const PACKET_BUF_SIZE: usize = 4096;
 const WG_TIMER_INTERVAL_MS: u64 = 250;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const IP_CHECK_TIMEOUT_SECS: u64 = 4;
@@ -734,6 +734,7 @@ impl VlessTransport {
         .await
         .map_err(|_| CoreError::Timeout(format!("VLESS connect timeout for {target}")))?
         .map_err(|err| CoreError::Network(format!("VLESS connect failed for {target}: {err}")))?;
+        let _ = stream.set_nodelay(true);
 
         let header = self.encode_request_header("1.1.1.1", 443);
         stream
@@ -893,6 +894,7 @@ impl ShadowsocksTransport {
         .map_err(|err| {
             CoreError::Network(format!("Shadowsocks connect failed for {target}: {err}"))
         })?;
+        let _ = stream.set_nodelay(true);
 
         let frame = Self::encode_target_frame("1.1.1.1", 443);
         stream

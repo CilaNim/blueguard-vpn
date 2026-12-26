@@ -31,11 +31,11 @@ object SingBoxConfigBuilder {
         sb.appendLine("  address: $LOCAL_SOCKS_HOST")
         sb.appendLine("  udp: 'udp'")
         sb.appendLine("misc:")
-        sb.appendLine("  task-stack-size: 81920")
-        sb.appendLine("  tcp-buffer-size: 65536")
+        sb.appendLine("  task-stack-size: 131072")
+        sb.appendLine("  tcp-buffer-size: 524288")
         sb.appendLine("  max-session-count: 0")
-        sb.appendLine("  connect-timeout: 5000")
-        sb.appendLine("  read-write-timeout: 60000")
+        sb.appendLine("  connect-timeout: 10000")
+        sb.appendLine("  read-write-timeout: 300000")
         sb.appendLine("  log-level: warn")
         return sb.toString()
     }
@@ -196,6 +196,10 @@ object SingBoxConfigBuilder {
             put("server", server)
             put("server_port", port)
             put("uuid", uuid)
+            put("connect_timeout", "10s")
+            put("tcp_keep_alive", "15s")
+            put("tcp_keep_alive_interval", "10s")
+            put("udp_fragment", true)
             if (flow.isNotBlank()) {
                 put("flow", flow)
             }
@@ -323,6 +327,10 @@ object SingBoxConfigBuilder {
             put("server_port", port)
             put("method", method)
             put("password", password)
+            put("connect_timeout", "10s")
+            put("tcp_keep_alive", "15s")
+            put("tcp_keep_alive_interval", "10s")
+            put("udp_fragment", true)
         }
     }
 
