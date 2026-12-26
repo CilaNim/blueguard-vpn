@@ -41,10 +41,11 @@ object SingBoxConfigBuilder {
     }
 
     fun buildSingBoxConfig(node: ServerNode, settings: AppSettings): String {
-        val outbound = when (node.protocol) {
+        val isWireGuard = node.protocol == ProtocolKind.WireGuard
+        val outboundOrEndpoint = when (node.protocol) {
             ProtocolKind.Vless -> buildVlessOutbound(node)
             ProtocolKind.Shadowsocks -> buildShadowsocksOutbound(node)
-            ProtocolKind.WireGuard -> buildWireGuardOutbound(node)
+            ProtocolKind.WireGuard -> buildWireGuardEndpoint(node)
             ProtocolKind.OpenVpn -> throw IllegalArgumentException(
                 "OpenVPN не поддерживается движком sing-box. Выберите VLESS, SS или WireGuard."
             )
@@ -95,6 +96,7 @@ object SingBoxConfigBuilder {
                             )
                         }
                     )
+                    put("final", "remote-dns")
                     put("strategy", if (settings.blockIpv6) "ipv4_only" else "prefer_ipv4")
                 }
             )
@@ -111,10 +113,20 @@ object SingBoxConfigBuilder {
                     )
                 }
             )
+            if (isWireGuard) {
+                put(
+                    "endpoints",
+                    buildJsonArray {
+                        add(outboundOrEndpoint)
+                    }
+                )
+            }
             put(
                 "outbounds",
                 buildJsonArray {
-                    add(outbound)
+                    if (!isWireGuard) {
+                        add(outboundOrEndpoint)
+                    }
                     add(
                         buildJsonObject {
                             put("type", "direct")
@@ -126,6 +138,7 @@ object SingBoxConfigBuilder {
             put(
                 "route",
                 buildJsonObject {
+                    put("default_domain_resolver", "local-dns")
                     put(
                         "rules",
                         buildJsonArray {
@@ -246,7 +259,7 @@ object SingBoxConfigBuilder {
                     )
                 }
 
-                "http", "xhttp" -> {
+                "http" -> {
                     put(
                         "transport",
                         buildJsonObject {
@@ -254,6 +267,12 @@ object SingBoxConfigBuilder {
                             put("path", path)
                             put("host", buildJsonArray { add(JsonPrimitive(hostHeader)) })
                         }
+                    )
+                }
+
+                "xhttp" -> {
+                    throw IllegalArgumentException(
+                        "Транспорт xhttp (Xray) не поддерживается sing-box. Выберите WS/Reality/SS или WireGuard."
                     )
                 }
             }
@@ -307,7 +326,7 @@ object SingBoxConfigBuilder {
         }
     }
 
-    private fun buildWireGuardOutbound(node: ServerNode): JsonObject {
+    private fun buildWireGuardEndpoint(node: ServerNode): JsonObject {
         var section = ""
         var privKey = ""
         var pubKey = ""
@@ -344,13 +363,23 @@ object SingBoxConfigBuilder {
         return buildJsonObject {
             put("type", "wireguard")
             put("tag", "proxy")
-            put("server", hp.first)
-            put("server_port", hp.second)
-            put("local_address", buildJsonArray { add(JsonPrimitive(address)) })
+            put("address", buildJsonArray { add(JsonPrimitive(address)) })
             put("private_key", privKey)
-            put("peer_public_key", pubKey)
-            if (psk.isNotBlank()) put("pre_shared_key", psk)
             put("mtu", mtu)
+            put(
+                "peers",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("address", hp.first)
+                            put("port", hp.second)
+                            put("public_key", pubKey)
+                            if (psk.isNotBlank()) put("pre_shared_key", psk)
+                            put("allowed_ips", buildJsonArray { add(JsonPrimitive("0.0.0.0/0")) })
+                        }
+                    )
+                }
+            )
         }
     }
 

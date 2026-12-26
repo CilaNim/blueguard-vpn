@@ -241,15 +241,19 @@ class BlueGuardVpnService : VpnService() {
         val proc = pb.start()
         singBoxProcess = proc
 
-        // Drain stdout/stderr in background so the pipe buffer never blocks sing-box
+        // Drain stdout/stderr in background and retain the last error line for clear UI feedback
+        val lastOutput = java.util.concurrent.atomic.AtomicReference("")
         serviceScope.launch {
             try {
                 proc.inputStream.bufferedReader().useLines { lines ->
                     lines.forEach { line ->
+                        if (line.isNotBlank()) {
+                            lastOutput.set(line.take(180))
+                        }
                         if (line.contains("ERROR", ignoreCase = true) ||
                             line.contains("FATAL", ignoreCase = true)
                         ) {
-                            VpnRuntimeState.setReconnecting(activeNode, line.take(120))
+                            VpnRuntimeState.setReconnecting(activeNode, line.take(140))
                         }
                     }
                 }
@@ -265,6 +269,10 @@ class BlueGuardVpnService : VpnService() {
             timeoutMs = 5000L
         )
         if (!ready) {
+            val reason = lastOutput.get().takeIf { it.isNotBlank() }
+                ?: "sing-box не запустился на 127.0.0.1:10808"
+            VpnRuntimeState.setError(reason)
+            updateNotification(getString(R.string.app_name), reason)
             stopAllEngines()
             return false
         }

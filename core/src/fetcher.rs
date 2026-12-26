@@ -55,14 +55,6 @@ pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
             "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6OHlPM0FOV2VmdXVHczFsUktYRUNRQTFGRWh4bFdGVjJwcFFNY0JhWm81WT0=@47.254.144.142:443#Germany%20Frankfurt",
         ),
         (
-            "CA",
-            "Canada",
-            "Toronto",
-            "Канада · Toronto",
-            91,
-            "vless://04d630b3-4b8d-422d-b53c-99addcb13191@104.16.75.207:443?alpn=h3,h2,http/1.1&fp=chrome&type=xhttp&sni=v3.sub1vpn.dpdns.org&mode=auto&path=/api&security=tls&encryption=none&insecure=0&host=v3.sub1vpn.dpdns.org&allowInsecure=0#Canada%20Toronto",
-        ),
-        (
             "US",
             "United States",
             "New York",
@@ -77,6 +69,14 @@ pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
             "США · New York (SS)",
             178,
             "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpRQ1hEeHVEbFRUTUQ3anRnSFVqSW9q@193.29.139.212:8080#United%20States%20New%20York%20SS",
+        ),
+        (
+            "CA",
+            "Canada",
+            "Toronto",
+            "Канада · Toronto (SS)",
+            451,
+            "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTozaDNoYjJncHRxejZzdXl0@198.100.154.175:8080#Canada%20Toronto%20SS",
         ),
     ];
 
