@@ -50,6 +50,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.blueguard.vpn.core.AppSettings
 import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
+import org.blueguard.vpn.core.SettingsBackup
 import org.blueguard.vpn.ui.VpnUiState
 import org.blueguard.vpn.ui.theme.BlueGuardColors
 import org.blueguard.vpn.vpn.PaymentApps
@@ -416,6 +417,109 @@ fun SettingsScreen(
                         PaymentApps.saveSelectedBypassApps(ctx, updated)
                         selectedApps = updated
                         showAppPicker = false
+                    }
+                )
+            }
+        }
+
+        item {
+            val ctx = LocalContext.current
+            var showRestoreDialog by remember { mutableStateOf(false) }
+            var restoreText by remember { mutableStateOf("") }
+            var backupStatus by remember { mutableStateOf<String?>(null) }
+
+            SettingsCard(title = "Резервная копия настроек") {
+                Text(
+                    text = "Сохраняет выбранные приложения, настройки DNS и импортированные серверы (включая WARP/VLESS) в буфер обмена.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant
+                )
+                if (!backupStatus.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = backupStatus!!,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = BlueGuardColors.Primary
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            val json = SettingsBackup.exportJson(
+                                ctx,
+                                settings,
+                                uiState.allServersSnapshot.ifEmpty { uiState.servers }
+                            )
+                            clipboardManager.setText(AnnotatedString(json))
+                            backupStatus = "Копия скопирована в буфер обмена"
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlueGuardColors.Primary,
+                            contentColor = BlueGuardColors.White
+                        )
+                    ) {
+                        Text(text = "Экспорт")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            restoreText = clipboardManager.getText()?.text.orEmpty()
+                            showRestoreDialog = true
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BlueGuardColors.Primary),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = BlueGuardColors.Primary
+                        )
+                    ) {
+                        Text(text = "Импорт")
+                    }
+                }
+            }
+
+            if (showRestoreDialog) {
+                AlertDialog(
+                    onDismissRequest = { showRestoreDialog = false },
+                    containerColor = BlueGuardColors.Background,
+                    titleContentColor = BlueGuardColors.OnBackground,
+                    title = { Text(text = "Восстановление настроек") },
+                    text = {
+                        SettingsTextField(
+                            value = restoreText,
+                            onValueChange = { restoreText = it },
+                            label = "JSON резервной копии",
+                            placeholder = "{\"version\":1,...}",
+                            singleLine = false
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val res = SettingsBackup.importJson(ctx, restoreText) { restored ->
+                                    onUpdateSettings { restored }
+                                }
+                                backupStatus = res.getOrElse { it.message ?: "Ошибка импорта" }
+                                showRestoreDialog = false
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = BlueGuardColors.Primary,
+                                contentColor = BlueGuardColors.White
+                            )
+                        ) {
+                            Text(text = "Восстановить")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showRestoreDialog = false }) {
+                            Text(text = "Отмена", color = BlueGuardColors.OnSurfaceVariant)
+                        }
                     }
                 )
             }
