@@ -48,7 +48,8 @@ object SingBoxConfigBuilder {
     fun buildSingBoxConfig(
         node: ServerNode,
         settings: AppSettings,
-        bootstrapDnsIp: String = DEFAULT_BOOTSTRAP_DNS_IP
+        bootstrapDnsIp: String = DEFAULT_BOOTSTRAP_DNS_IP,
+        directDnsFallback: Boolean = false
     ): String {
         val isWireGuard = node.protocol == ProtocolKind.WireGuard
         val outboundOrEndpoint = when (node.protocol) {
@@ -63,7 +64,7 @@ object SingBoxConfigBuilder {
         val localDnsServer = bootstrapDnsIp.trim()
             .takeIf { IPV4_LITERAL.matches(it) }
             ?: DEFAULT_BOOTSTRAP_DNS_IP
-        val remoteDnsObject = buildRemoteDnsServer(settings)
+        val remoteDnsObject = buildRemoteDnsServer(settings, directDnsFallback)
 
         val root = buildJsonObject {
             put(
@@ -208,7 +209,10 @@ object SingBoxConfigBuilder {
         return root.toString()
     }
 
-    private fun buildRemoteDnsServer(settings: AppSettings): JsonObject {
+    private fun buildRemoteDnsServer(
+        settings: AppSettings,
+        directDnsFallback: Boolean = false
+    ): JsonObject {
         val raw = settings.dnsPrimary.trim().ifEmpty { "https://dns.adguard-dns.com/dns-query" }
         val lower = raw.lowercase()
 
@@ -275,8 +279,11 @@ object SingBoxConfigBuilder {
             if (path != null) {
                 put("path", path)
             }
-            // Route hijacked app DNS through the VPN server to prevent ISP DNS leaks & CDN/geo mismatches
-            put("detour", "proxy")
+            // Route hijacked app DNS through the VPN server by default to prevent ISP DNS leaks & geo mismatches;
+            // allow direct encrypted DoH fallback when the user enables it for proxies that block DoH.
+            if (!directDnsFallback) {
+                put("detour", "proxy")
+            }
             if (!isIpLiteral) {
                 put("domain_resolver", "local-dns")
             }

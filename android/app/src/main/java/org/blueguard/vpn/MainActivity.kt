@@ -182,9 +182,9 @@ class MainActivity : ComponentActivity() {
                                 onUpdateSettings = viewModel::updateSettings,
                                 onSaveDns = viewModel::updateDns,
                                 onSaveSplitRules = viewModel::updateSplitTunnelRules,
-                                onExportLogs = viewModel::exportLogs,
+                                onExportLogs = { viewModel.exportLogs(applicationContext) },
                                 onDismissLogs = viewModel::dismissExportedLogs,
-                                onClearLogs = viewModel::clearLogs,
+                                onClearLogs = { viewModel.clearLogs(applicationContext) },
                                 onDismissError = viewModel::clearError,
                                 onDismissInfo = viewModel::clearInfo
                             )

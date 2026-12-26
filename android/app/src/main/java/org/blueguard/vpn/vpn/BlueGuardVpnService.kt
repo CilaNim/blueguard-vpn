@@ -39,9 +39,12 @@ import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.extractNativeError
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetSocketAddress
+import java.net.Proxy
 import java.net.Socket
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -343,10 +346,22 @@ class BlueGuardVpnService : VpnService() {
 
             // 1. Build & write sing-box config JSON (fail fast on deterministic config errors)
             val bootstrapDnsIp = resolveBootstrapDnsIp()
+            val directDnsFallback = PaymentApps.isDirectDnsFallbackEnabled(this)
+            VpnDiagnostics.log(
+                this,
+                "START",
+                "node=${node.name} (${node.protocol.wireName} ${node.host}:${node.port}) bootstrapDns=$bootstrapDnsIp directDns=$directDnsFallback mtu=$TUN_MTU"
+            )
             val singBoxConfigJson = try {
-                SingBoxConfigBuilder.buildSingBoxConfig(node, settings, bootstrapDnsIp)
+                SingBoxConfigBuilder.buildSingBoxConfig(
+                    node,
+                    settings,
+                    bootstrapDnsIp,
+                    directDnsFallback
+                )
             } catch (iae: IllegalArgumentException) {
                 val msg = iae.message ?: "Неверная конфигурация сервера"
+                VpnDiagnostics.log(this, "CFG_ERR", msg)
                 return@withLock StartResult.FatalError(msg)
             }
             val singBoxConfigFile = File(filesDir, "singbox.json")
@@ -401,6 +416,13 @@ class BlueGuardVpnService : VpnService() {
                         lines.forEach { line ->
                             if (line.isNotBlank()) {
                                 lastOutput.set(line.take(180))
+                                if (
+                                    line.contains("ERROR", ignoreCase = true) ||
+                                    line.contains("WARN", ignoreCase = true) ||
+                                    FATAL_LOG_REGEX.containsMatchIn(line)
+                                ) {
+                                    VpnDiagnostics.log(this@BlueGuardVpnService, "SB", line)
+                                }
                             }
                             if (
                                 FATAL_LOG_REGEX.containsMatchIn(line) &&
@@ -471,9 +493,11 @@ class BlueGuardVpnService : VpnService() {
                 }
             }
             if (tproxyError != null) {
+                VpnDiagnostics.log(this, "TPROXY", "FAIL: $tproxyError")
                 stopAllEnginesSync()
                 return@withLock StartResult.TransientError(tproxyError)
             }
+            VpnDiagnostics.log(this, "TPROXY", "Started ok on tun fd")
             StartResult.Success
         }
 
@@ -574,29 +598,56 @@ class BlueGuardVpnService : VpnService() {
 
         var pausedForPaymentPkg: String? = null
         var lastStatsAt = SystemClock.elapsedRealtime()
+        var lastDiagAt = lastStatsAt
+
+        // Real non-blocking end-to-end HTTP 204 health check via local SOCKS5 proxy
+        if (node.protocol != ProtocolKind.OpenVpn) {
+            serviceScope.launch {
+                val probe = runSocksHealthCheck()
+                VpnDiagnostics.log(this@BlueGuardVpnService, "PROBE", probe.summary)
+                if (!probe.ok && !userDisconnectRequested && singBoxProcess?.isAlive == true) {
+                    updateNotification(
+                        title = "BlueGuard · ${node.countryName} (слабый отклик)",
+                        text = probe.summary.take(120)
+                    )
+                }
+            }
+        }
+
         while (serviceScope.isActive && !userDisconnectRequested) {
             delay(FG_POLL_INTERVAL_MS)
 
-            // Detect foreground payment/bank/Tulpar/bonus apps every 500ms (when Usage Access is granted)
-            val fgPkg = PaymentApps.getForegroundPackage(this)
+            // Detect foreground user-selected bypass apps every 500ms (only when enabled & Usage Access granted)
+            val autoPauseOn = PaymentApps.isAutoPauseEnabled(this)
+            val selectedBypassApps = if (autoPauseOn) {
+                PaymentApps.getSelectedBypassApps(this)
+            } else {
+                emptySet()
+            }
+            val fgPkg = if (autoPauseOn && selectedBypassApps.isNotEmpty()) {
+                PaymentApps.getForegroundPackage(this)
+            } else {
+                null
+            }
             if (fgPkg != null) {
-                if (fgPkg != packageName && PaymentApps.isPaymentOrBonusApp(fgPkg)) {
+                if (fgPkg != packageName && PaymentApps.isPaymentOrBonusApp(fgPkg, selectedBypassApps)) {
                     if (pausedForPaymentPkg != fgPkg) {
                         pausedForPaymentPkg = fgPkg
                         pausedForPayment = true
                         networkChangePending.set(false)
                         reconnectDebounceJob?.cancel()
-                        val appName = PaymentApps.getAppLabel(fgPkg) ?: fgPkg.substringAfterLast('.')
+                        val appName = PaymentApps.getAppLabel(this, fgPkg)
+                        VpnDiagnostics.log(this, "PAUSE", "Auto-pause for $appName ($fgPkg)")
                         stopAllEngines()
                         VpnRuntimeState.setReconnecting(node, "Пауза: $appName")
                         updateNotification(
                             title = "BlueGuard · Пауза ($appName)",
-                            text = "VPN отключён на время работы приложения оплаты"
+                            text = "VPN отключён на время работы выбранного приложения"
                         )
                     }
                     continue
                 } else if (pausedForPaymentPkg != null) {
-                    // User left the payment app (including home screen or BlueGuard) — resume VPN cleanly
+                    VpnDiagnostics.log(this, "RESUME", "Left $pausedForPaymentPkg -> $fgPkg")
                     pausedForPaymentPkg = null
                     pausedForPayment = false
                     updateNotification(
@@ -646,6 +697,14 @@ class BlueGuardVpnService : VpnService() {
             lastTx = txTotal
             lastRx = rxTotal
             lastCheckAt = now
+            if (now - lastDiagAt >= 10_000L) {
+                lastDiagAt = now
+                VpnDiagnostics.log(
+                    this,
+                    "TRAFFIC",
+                    "tx=${formatSpeed(txBps)} rx=${formatSpeed(rxBps)} totalTx=${txTotal / 1024}KB totalRx=${rxTotal / 1024}KB"
+                )
+            }
 
             val uptimeSecs = ((now - startedAt) / 1000L).coerceAtLeast(0L)
             VpnRuntimeState.setConnected(
@@ -662,6 +721,38 @@ class BlueGuardVpnService : VpnService() {
             )
         }
         return MonitorOutcome.STOPPED
+    }
+
+    private data class ProbeResult(val ok: Boolean, val summary: String)
+
+    private fun runSocksHealthCheck(): ProbeResult {
+        val started = SystemClock.elapsedRealtime()
+        return try {
+            val proxy = Proxy(
+                Proxy.Type.SOCKS,
+                InetSocketAddress(
+                    SingBoxConfigBuilder.LOCAL_SOCKS_HOST,
+                    SingBoxConfigBuilder.LOCAL_SOCKS_PORT
+                )
+            )
+            val conn = (URL("https://www.google.com/generate_204").openConnection(proxy) as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                instanceFollowRedirects = false
+                useCaches = false
+            }
+            val code = conn.responseCode
+            conn.disconnect()
+            val ms = SystemClock.elapsedRealtime() - started
+            if (code in 200..399) {
+                ProbeResult(true, "HTTP $code · ${ms} ms")
+            } else {
+                ProbeResult(false, "HTTP $code · ${ms} ms (сервер не отвечает корректно)")
+            }
+        } catch (t: Throwable) {
+            val ms = SystemClock.elapsedRealtime() - started
+            ProbeResult(false, "Нет ответа через сервер (${ms} ms): ${t.javaClass.simpleName}: ${t.message ?: ""}".trim())
+        }
     }
 
     private suspend fun waitForLocalPort(

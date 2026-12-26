@@ -11,12 +11,24 @@ import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 
+data class InstalledAppItem(
+    val packageName: String,
+    val label: String,
+    val isSuggestedPayment: Boolean
+)
+
 /**
- * Detects Kyrgyzstan payment, banking, Tulpar transit, and store loyalty/bonus apps
- * by BOTH package name and human-readable launcher label so BlueGuard VPN can
- * exclude them from the tunnel and automatically pause while the user is inside them.
+ * Manages user-selected bypass / auto-pause apps installed on the device.
+ * Uses strictly the apps selected by the user (seeded once with known installed KG bank/Tulpar
+ * packages — never fuzzy keywords that cause false VPN disconnects).
  */
 object PaymentApps {
+
+    private const val PREFS_NAME = "blueguard_bypass_prefs"
+    private const val KEY_INITIALIZED = "bypass_initialized"
+    private const val KEY_SELECTED_APPS = "selected_bypass_apps"
+    private const val KEY_AUTO_PAUSE_ENABLED = "auto_pause_enabled"
+    private const val KEY_DIRECT_DNS_FALLBACK = "direct_dns_fallback"
 
     private val KNOWN_PACKAGES: Set<String> = setOf(
         // Кыргызстан: банки
@@ -91,26 +103,17 @@ object PaymentApps {
         "ru.yandex.taxi"
     )
 
-    private val PACKAGE_KEYWORDS: List<String> = listOf(
-        "bank", "mbank", "mb_kyrgyzstan", "optima", "bakai", "demir", "kicb",
-        "eldik", "rsk", "aiyl", "keremet", "doscredo", "halyk", "kompanion",
-        "tulpar", "dengi", "omoney", "o_dengi", "moio", "nurtelecom", "elsom",
-        "megapay", "mega24", "balance", "finik", "wallet", "bonus", "loyalty",
-        "cashback", "globus", "frunze", "narodnyi", "narodniy", "umai",
-        "kulikov", "kassa", "pay24", "quickpay", "payment"
-    )
-
-    private val LABEL_KEYWORDS: List<String> = listOf(
+    private val SUGGESTION_KEYWORDS: List<String> = listOf(
         "банк", "bank", "мбанк", "mbank", "оптима", "optima", "бакай", "bakai",
         "демир", "demir", "kicb", "элдик", "eldik", "рск", "rsk", "айыл",
         "керемет", "компаньон", "тулпар", "tulpar", "о!деньги", "мой о!",
-        "megapay", "mega24", "мегапей", "balance", "баланс", "элсом", "elsom",
-        "финик", "finik", "кошелек", "wallet", "глобус", "globus", "народный",
-        "фрунзе", "frunze", "umai", "куликов", "бонус", "bonus", "кэшбэк",
-        "cashback", "loyalty", "pay24", "quickpay"
+        "megapay", "mega24", "баланс", "balance", "элсом", "elsom",
+        "финик", "finik", "глобус", "globus", "народный", "narodnyi",
+        "фрунзе", "frunze", "umai", "куликов", "kulikov", "бонус", "bonus",
+        "cashback", "кэшбэк", "pay24", "quickpay"
     )
 
-    private val IGNORED_PACKAGES: Set<String> = setOf(
+    private val IGNORED_SYSTEM_PACKAGES: Set<String> = setOf(
         "com.android.systemui",
         "android",
         "com.google.android.inputmethod.latin",
@@ -122,7 +125,7 @@ object PaymentApps {
     private val stateLock = Any()
 
     @Volatile
-    private var cachedPaymentLabels: Map<String, String> = emptyMap()
+    private var cachedAppLabels: Map<String, String> = emptyMap()
 
     @Volatile
     private var lastForegroundPkg: String? = null
@@ -137,27 +140,94 @@ object PaymentApps {
         }
     }
 
-    fun isPaymentOrBonusApp(packageName: String): Boolean {
-        val pkg = packageName.trim().lowercase()
-        if (pkg.isEmpty()) return false
-        if (pkg in KNOWN_PACKAGES) return true
-        if (cachedPaymentLabels.containsKey(packageName.trim())) return true
-        return PACKAGE_KEYWORDS.any { pkg.contains(it) }
-    }
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    fun getAppLabel(packageName: String): String? {
-        return cachedPaymentLabels[packageName.trim()]
+    fun isAutoPauseEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_AUTO_PAUSE_ENABLED, true)
+
+    fun setAutoPauseEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_AUTO_PAUSE_ENABLED, enabled).apply()
     }
 
     /**
-     * Scans installed launcher apps matching BOTH package IDs and display labels
-     * (Russian & English) for KG banks, Tulpar, wallets, and bonus/loyalty apps.
+     * When true, remote DoH (dns.adguard-dns.com) connects directly over encrypted TLS
+     * instead of detouring through the proxy server — fixes total stalls when a proxy blocks DoH.
      */
-    fun findInstalledPaymentPackages(context: Context): Set<String> {
+    fun isDirectDnsFallbackEnabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DIRECT_DNS_FALLBACK, false)
+
+    fun setDirectDnsFallbackEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DIRECT_DNS_FALLBACK, enabled).apply()
+    }
+
+    /**
+     * Returns the exact set of user-selected bypass/auto-pause package names.
+     * On first access (before user ever edited the list), seeds strictly from KNOWN_PACKAGES
+     * that are actually installed on this device.
+     */
+    fun getSelectedBypassApps(context: Context): Set<String> {
+        val p = prefs(context)
         val selfPkg = context.packageName
-        val result = mutableSetOf<String>()
+        if (!p.getBoolean(KEY_INITIALIZED, false)) {
+            val installedKnown = loadInstalledApps(context)
+                .filter { it.packageName in KNOWN_PACKAGES }
+                .map { it.packageName }
+                .toSet()
+            p.edit()
+                .putBoolean(KEY_INITIALIZED, true)
+                .putStringSet(KEY_SELECTED_APPS, installedKnown)
+                .apply()
+            return installedKnown - selfPkg
+        }
+        return (p.getStringSet(KEY_SELECTED_APPS, emptySet()) ?: emptySet())
+            .filter { it.isNotBlank() && it != selfPkg }
+            .toSet()
+    }
+
+    fun saveSelectedBypassApps(context: Context, packages: Set<String>) {
+        val selfPkg = context.packageName
+        val cleaned = packages.map { it.trim() }.filter { it.isNotEmpty() && it != selfPkg }.toSet()
+        prefs(context).edit()
+            .putBoolean(KEY_INITIALIZED, true)
+            .putStringSet(KEY_SELECTED_APPS, cleaned)
+            .apply()
+    }
+
+    fun findInstalledPaymentPackages(context: Context): Set<String> {
+        return getSelectedBypassApps(context)
+    }
+
+    fun isPaymentOrBonusApp(packageName: String, selectedApps: Set<String>): Boolean {
+        return packageName.trim() in selectedApps
+    }
+
+    fun getAppLabel(context: Context, packageName: String): String {
+        val pkg = packageName.trim()
+        cachedAppLabels[pkg]?.let { return it }
+        return try {
+            val pm = context.packageManager
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+            pm.getApplicationLabel(info).toString().trim().ifEmpty { pkg.substringAfterLast('.') }
+        } catch (_: Throwable) {
+            pkg.substringAfterLast('.')
+        }
+    }
+
+    /**
+     * Loads all launchable apps installed on the device so the user can explicitly choose
+     * which apps bypass VPN and trigger auto-pause.
+     */
+    fun loadInstalledApps(context: Context): List<InstalledAppItem> {
+        val selfPkg = context.packageName
         val labels = mutableMapOf<String, String>()
-        result.addAll(KNOWN_PACKAGES)
+        val seen = mutableSetOf<String>()
+        val items = mutableListOf<InstalledAppItem>()
 
         try {
             val pm = context.packageManager
@@ -170,29 +240,33 @@ object PaymentApps {
             }
             for (info in resolved) {
                 val pkg = info.activityInfo?.packageName ?: continue
-                if (pkg == selfPkg) continue
+                if (pkg == selfPkg || !seen.add(pkg)) continue
                 val label = try {
                     info.loadLabel(pm)?.toString()?.trim().orEmpty()
                 } catch (_: Throwable) {
                     ""
-                }
+                }.ifEmpty { pkg }
+                labels[pkg] = label
                 val lowerPkg = pkg.lowercase()
                 val lowerLabel = label.lowercase()
-                val matchesPkg = lowerPkg in KNOWN_PACKAGES || PACKAGE_KEYWORDS.any { lowerPkg.contains(it) }
-                val matchesLabel = lowerLabel.isNotEmpty() && LABEL_KEYWORDS.any { lowerLabel.contains(it) }
-                if (matchesPkg || matchesLabel) {
-                    result.add(pkg)
-                    if (label.isNotEmpty()) {
-                        labels[pkg] = label
-                    }
-                }
+                val suggested = lowerPkg in KNOWN_PACKAGES ||
+                    SUGGESTION_KEYWORDS.any { lowerPkg.contains(it) || lowerLabel.contains(it) }
+                items.add(
+                    InstalledAppItem(
+                        packageName = pkg,
+                        label = label,
+                        isSuggestedPayment = suggested
+                    )
+                )
             }
         } catch (_: Throwable) {
         }
 
-        result.remove(selfPkg)
-        cachedPaymentLabels = labels
-        return result
+        cachedAppLabels = labels
+        return items.sortedWith(
+            compareByDescending<InstalledAppItem> { it.isSuggestedPayment }
+                .thenBy { it.label.lowercase() }
+        )
     }
 
     fun hasUsageStatsPermission(context: Context): Boolean {
@@ -229,15 +303,6 @@ object PaymentApps {
         }
     }
 
-    /**
-     * Queries the current foreground app package via UsageStatsManager using:
-     * 1) Screen-off check via PowerManager.isInteractive (avoids waking/polling when locked),
-     * 2) Stateful UsageEvents transitions (ACTIVITY_RESUMED / ACTIVITY_PAUSED) so long-running
-     *    apps like YouTube, Instagram, Telegram, Chrome, Gemini, Antigravity, and WhatsApp never
-     *    trigger stale fallbacks,
-     * 3) Strict INTERVAL_DAILY fallback (lastTimeUsed >= end - 300_000L) only when no UsageEvents
-     *    history has been seen yet.
-     */
     fun getForegroundPackage(context: Context): String? {
         if (!hasUsageStatsPermission(context)) return null
         return try {
@@ -252,7 +317,6 @@ object PaymentApps {
                 val hadHistory = lastEventTs > 0L
                 val reuseWindow = hadHistory && lastEventTs <= end && end - lastEventTs < 600_000L
                 if (!reuseWindow) {
-                    // Clear stale app state across fresh lookups, >10m gaps, or NTP backward clock jumps
                     lastForegroundPkg = null
                     lastEventTs = 0L
                 }
@@ -266,7 +330,7 @@ object PaymentApps {
                     while (events.hasNextEvent()) {
                         events.getNextEvent(event)
                         val pkg = event.packageName
-                        if (pkg.isNullOrBlank() || pkg in IGNORED_PACKAGES) continue
+                        if (pkg.isNullOrBlank() || pkg in IGNORED_SYSTEM_PACKAGES) continue
                         val ts = event.timeStamp
                         if (baselineTs > 0L && ts < baselineTs) continue
 
@@ -301,9 +365,6 @@ object PaymentApps {
                 if (lastForegroundPkg != null) return lastForegroundPkg
                 if (lastEventTs > 0L) return null
 
-                // Strict fallback only when UsageEvents yielded no history yet:
-                // require lastTimeUsed strictly inside the last 5 minutes (not earlier that day).
-                // Never latch the fallback result into lastForegroundPkg so stale buckets cannot stick.
                 val windowStart = end - 300_000L
                 val stats = usm.queryUsageStats(
                     UsageStatsManager.INTERVAL_DAILY,
@@ -313,7 +374,7 @@ object PaymentApps {
                 stats
                     ?.filter {
                         !it.packageName.isNullOrBlank() &&
-                            it.packageName !in IGNORED_PACKAGES &&
+                            it.packageName !in IGNORED_SYSTEM_PACKAGES &&
                             it.lastTimeUsed >= windowStart
                     }
                     ?.maxByOrNull { it.lastTimeUsed }

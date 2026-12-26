@@ -332,26 +332,45 @@ fun SettingsScreen(
             val ctx = LocalContext.current
             val lifecycleOwner = LocalLifecycleOwner.current
             var usageGranted by remember { mutableStateOf(PaymentApps.hasUsageStatsPermission(ctx)) }
+            var autoPauseEnabled by remember { mutableStateOf(PaymentApps.isAutoPauseEnabled(ctx)) }
+            var directDnsFallback by remember { mutableStateOf(PaymentApps.isDirectDnsFallbackEnabled(ctx)) }
+            var selectedApps by remember { mutableStateOf(PaymentApps.getSelectedBypassApps(ctx)) }
+            var showAppPicker by remember { mutableStateOf(false) }
+
             DisposableEffect(lifecycleOwner, ctx) {
                 val observer = LifecycleEventObserver { _, event ->
                     if (event == Lifecycle.Event.ON_RESUME) {
                         usageGranted = PaymentApps.hasUsageStatsPermission(ctx)
+                        selectedApps = PaymentApps.getSelectedBypassApps(ctx)
                     }
                 }
                 lifecycleOwner.lifecycle.addObserver(observer)
                 onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
             }
-            SettingsCard(title = "Банки, Тулпар и бонусы") {
-                Text(
-                    text = if (usageGranted) {
-                        "Отслеживание активно: VPN сам ставится на паузу при открытии банков, Тулпар и бонусных приложений и включается обратно при выходе."
-                    } else {
-                        "Исключение банков и Тулпар из туннеля уже работает. Для автопаузы выдайте доступ к статистике использования (если переключатель серый на Android 13+/HyperOS: Настройки → Приложения → BlueGuard VPN → ⋮ → Разрешить ограниченные настройки)."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = BlueGuardColors.OnSurfaceVariant
+
+            SettingsCard(title = "Приложения без VPN и автопауза") {
+                ToggleRow(
+                    title = "Отключать VPN в выбранных приложениях",
+                    subtitle = "Выбранные приложения всегда идут мимо туннеля и ставят VPN на паузу при открытии",
+                    checked = autoPauseEnabled,
+                    onCheckedChange = { checked ->
+                        autoPauseEnabled = checked
+                        PaymentApps.setAutoPauseEnabled(ctx, checked)
+                    }
                 )
                 Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = { showAppPicker = true },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BlueGuardColors.Primary,
+                        contentColor = BlueGuardColors.White
+                    )
+                ) {
+                    Text(text = "Выбрать приложения (${selectedApps.size})")
+                }
+                Spacer(modifier = Modifier.height(8.dp))
                 OutlinedButton(
                     onClick = { PaymentApps.openUsageStatsSettings(ctx) },
                     modifier = Modifier.fillMaxWidth(),
@@ -369,6 +388,36 @@ fun SettingsScreen(
                         }
                     )
                 }
+                if (!usageGranted) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Если переключатель серый (Android 13+/HyperOS): Настройки → Приложения → BlueGuard VPN → ⋮ → Разрешить ограниченные настройки.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.OnSurfaceVariant
+                    )
+                }
+                BlueDivider()
+                ToggleRow(
+                    title = "Прямой DoH DNS (резервный режим)",
+                    subtitle = "Включи, если сайты бесконечно грузятся: отправляет AdGuard DoH напрямую по TLS мимо прокси",
+                    checked = directDnsFallback,
+                    onCheckedChange = { checked ->
+                        directDnsFallback = checked
+                        PaymentApps.setDirectDnsFallbackEnabled(ctx, checked)
+                    }
+                )
+            }
+
+            if (showAppPicker) {
+                AppPickerDialog(
+                    initialSelected = selectedApps,
+                    onDismiss = { showAppPicker = false },
+                    onSave = { updated ->
+                        PaymentApps.saveSelectedBypassApps(ctx, updated)
+                        selectedApps = updated
+                        showAppPicker = false
+                    }
+                )
             }
         }
     }

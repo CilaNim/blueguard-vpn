@@ -24,6 +24,7 @@ import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.TunnelSnapshot
 import org.blueguard.vpn.core.TunnelStatus
 import org.blueguard.vpn.core.extractNativeError
+import org.blueguard.vpn.vpn.VpnDiagnostics
 import org.blueguard.vpn.vpn.VpnRuntimeState
 
 data class VpnUiState(
@@ -562,20 +563,34 @@ class VpnViewModel : ViewModel() {
         _uiState.update { it.copy(infoMessage = "Список исключений обновлён") }
     }
 
-    fun exportLogs() {
+    fun exportLogs(context: android.content.Context? = null) {
         if (!_uiState.value.engineReady) return
         viewModelScope.launch {
             try {
-                val logs = withContext(Dispatchers.IO) {
+                val rustLogs = withContext(Dispatchers.IO) {
                     NativeBridge.exportLogs()
                 }
-                val err = extractNativeError(logs)
-                if (err != null) {
+                val diagLogs = withContext(Dispatchers.IO) {
+                    VpnDiagnostics.dump(context)
+                }
+                val err = extractNativeError(rustLogs)
+                if (err != null && diagLogs.isBlank()) {
                     _uiState.update { it.copy(errorMessage = "Экспорт логов: $err") }
                 } else {
+                    val combined = buildString {
+                        if (diagLogs.isNotBlank()) {
+                            appendLine("=== Диагностика VPN / sing-box ===")
+                            appendLine(diagLogs)
+                        }
+                        if (err == null && rustLogs.isNotBlank()) {
+                            if (isNotEmpty()) appendLine()
+                            appendLine("=== Локальный журнал ядра ===")
+                            appendLine(rustLogs)
+                        }
+                    }.trim()
                     _uiState.update {
                         it.copy(
-                            exportedLogs = logs.ifBlank { "Локальный журнал пуст." },
+                            exportedLogs = combined.ifBlank { "Локальный журнал пуст." },
                             errorMessage = null
                         )
                     }
@@ -594,11 +609,12 @@ class VpnViewModel : ViewModel() {
         _uiState.update { it.copy(exportedLogs = null) }
     }
 
-    fun clearLogs() {
+    fun clearLogs(context: android.content.Context? = null) {
         if (!_uiState.value.engineReady) return
         viewModelScope.launch {
             try {
                 val cleared = withContext(Dispatchers.IO) {
+                    VpnDiagnostics.clear(context)
                     NativeBridge.clearLogs()
                 }
                 _uiState.update {
