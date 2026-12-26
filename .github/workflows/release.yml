@@ -97,89 +97,6 @@ jobs:
             desktop/src-tauri/wintun.dll.sha256
           if-no-files-found: error
 
-  build-linux:
-    name: Build Linux (.AppImage)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            libssl-dev \
-            librsvg2-dev \
-            patchelf \
-            libfuse2 \
-            pkg-config
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Install Tauri CLI v2
-        run: npm --prefix desktop install --no-save @tauri-apps/cli@^2
-
-      - name: Build Linux AppImage
-        working-directory: desktop/src-tauri
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: npx --prefix .. tauri build --bundles appimage
-
-      - name: Verify Linux AppImage ldd & 10s smoke launch
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends xvfb dbus-x11
-          APPIMAGE="$(find target/release/bundle/appimage -name '*.AppImage' | head -n 1)"
-          test -n "$APPIMAGE"
-          chmod +x "$APPIMAGE"
-          WORK="$(mktemp -d)"
-          cp "$APPIMAGE" "$WORK/app.AppImage"
-          (cd "$WORK" && ./app.AppImage --appimage-extract >/dev/null)
-          BIN="$(find "$WORK/squashfs-root/usr/bin" -maxdepth 1 -type f -executable | head -n 1)"
-          test -n "$BIN"
-          echo "Binary: $BIN ($(stat -c%s "$BIN") bytes)"
-          echo "--- ldd ---"
-          LDD_OUT="$(LD_LIBRARY_PATH="$WORK/squashfs-root/usr/lib" ldd "$BIN")"
-          echo "$LDD_OUT"
-          if echo "$LDD_OUT" | grep -q "not found"; then
-            echo "ERROR: Missing shared libraries detected!" >&2
-            exit 1
-          fi
-          echo "--- 10s xvfb smoke launch (via AppRun) ---"
-          BLUEGUARD_DRY_RUN=1 APPDIR="$WORK/squashfs-root" dbus-run-session -- xvfb-run -a "$WORK/squashfs-root/AppRun" >"$WORK/stdout.log" 2>"$WORK/stderr.log" &
-          XVFB_PID=$!
-          sleep 10
-          APP_PID="$(pgrep -f "blueguard-desktop" | head -n 1 || true)"
-          if [ -z "$APP_PID" ] || ! kill -0 "$APP_PID" 2>/dev/null; then
-            echo "STDOUT:"; cat "$WORK/stdout.log" || true
-            echo "STDERR:"; cat "$WORK/stderr.log" || true
-            echo "ERROR: App binary exited or crashed within 10s!" >&2
-            exit 1
-          fi
-          RSS_KB="$(awk '/^VmRSS:/ {print $2}' "/proc/$APP_PID/status" 2>/dev/null || echo 0)"
-          RSS_MB="$(awk "BEGIN {printf \"%.2f\", $RSS_KB/1024}")"
-          echo "SMOKE_LINUX_PASS pid=$APP_PID alive_10s=true VmRSS=${RSS_MB}MB"
-          echo "STDERR:"; cat "$WORK/stderr.log" || true
-          kill "$APP_PID" "$XVFB_PID" 2>/dev/null || true
-          rm -rf "$WORK"
-
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: blueguard-linux
-          path: target/release/bundle/appimage/*.AppImage
-          if-no-files-found: error
-
   build-android:
     name: Build Android APK (arm64-v8a)
     runs-on: ubuntu-latest
@@ -295,7 +212,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-linux, build-android]
+    needs: [build-windows, build-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
