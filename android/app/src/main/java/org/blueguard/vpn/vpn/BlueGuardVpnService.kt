@@ -721,7 +721,7 @@ class BlueGuardVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
         private const val REQ_OPEN_APP = 10
         private const val REQ_DISCONNECT = 11
-        private const val TUN_MTU = 1400
+        private const val TUN_MTU = 1280
         private const val TUN_IPV4_ADDR = "10.8.0.2"
         private const val TUN_IPV4_PREFIX = 24
         private const val TUN_IPV6_ULA_ADDR = "fd00:4247::2"

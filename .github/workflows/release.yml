@@ -221,6 +221,9 @@ jobs:
             "route": {
               "default_domain_resolver": "local-dns",
               "rules": [
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "network": "udp", "port": 443, "action": "reject" },
                 { "ip_is_private": true, "outbound": "direct" },
                 { "domain_suffix": [".kg"], "outbound": "direct" },
                 { "ip_cidr": ["::/0"], "action": "reject" }

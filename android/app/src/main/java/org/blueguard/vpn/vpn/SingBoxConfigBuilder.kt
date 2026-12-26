@@ -145,6 +145,27 @@ object SingBoxConfigBuilder {
                     put(
                         "rules",
                         buildJsonArray {
+                            // 1. Sniff TLS SNI / HTTP Host / DNS / QUIC for accurate routing
+                            add(
+                                buildJsonObject {
+                                    put("action", "sniff")
+                                }
+                            )
+                            // 2. Hijack DNS straight into sing-box AdGuard DoH cache (stops UDP:53 hangs)
+                            add(
+                                buildJsonObject {
+                                    put("protocol", "dns")
+                                    put("action", "hijack-dns")
+                                }
+                            )
+                            // 3. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
+                            add(
+                                buildJsonObject {
+                                    put("network", "udp")
+                                    put("port", 443)
+                                    put("action", "reject")
+                                }
+                            )
                             add(
                                 buildJsonObject {
                                     put("ip_is_private", true)
@@ -214,8 +235,8 @@ object SingBoxConfigBuilder {
             put("server_port", port)
             put("uuid", uuid)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "15s")
-            put("tcp_keep_alive_interval", "10s")
+            put("tcp_keep_alive", "10s")
+            put("tcp_keep_alive_interval", "5s")
             put("udp_fragment", true)
             if (flow.isNotBlank()) {
                 put("flow", flow)
@@ -345,8 +366,8 @@ object SingBoxConfigBuilder {
             put("method", method)
             put("password", password)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "15s")
-            put("tcp_keep_alive_interval", "10s")
+            put("tcp_keep_alive", "10s")
+            put("tcp_keep_alive_interval", "5s")
             put("udp_fragment", true)
         }
     }
