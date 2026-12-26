@@ -352,13 +352,16 @@ jobs:
 
           for f in "$APK_FILE" "$EXE_FILE" "dist/SHA256SUMS.txt"; do
             if [ -n "$f" ] && [ -f "$f" ]; then
-              SIZE_BYTES="$(stat -c%s "$f")"
-              NAME="$(basename "$f")"
+              chmod a+r "$f" || true
+              ABS_FILE="$(realpath "$f")"
+              SIZE_BYTES="$(stat -c%s "$ABS_FILE")"
+              NAME="$(basename "$ABS_FILE")"
               if [ "$SIZE_BYTES" -le 50331648 ]; then
                 echo "Sending $NAME ($SIZE_BYTES bytes) to Telegram..."
+                ls -la "$ABS_FILE"
                 curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                   -F "chat_id=${TELEGRAM_CHAT_ID}" \
-                  -F "document=@${f}" \
+                  -F "document=@${ABS_FILE};filename=${NAME}" \
                   -F "caption=BlueGuard VPN ${TAG} — ${NAME}" >/dev/null
               else
                 echo "Skipping $NAME ($SIZE_BYTES bytes > 48 MB Telegram Bot API limit); download from $REL_URL"
