@@ -1,0 +1,117 @@
+{
+  "project": "blueguard-vpn",
+  "updated_at": "2026-12-26",
+  "ram_budgets_mb": {
+    "desktop_active": { "min": 25, "max": 38 },
+    "desktop_tray": { "min": 12, "max": 18 },
+    "android_active": { "min": 35, "max": 55 }
+  },
+  "cargo_release_profile": {
+    "opt-level": "z",
+    "lto": true,
+    "codegen-units": 1,
+    "strip": true,
+    "panic": "abort"
+  },
+  "palette": {
+    "allowed": {
+      "bg_primary": "#FFFFFF",
+      "bg_secondary": "#F4F8FC",
+      "primary": "#0F52BA",
+      "primary_active": "#1D4ED8",
+      "secondary": "#3B82F6",
+      "container": "#DBEAFE",
+      "text_primary": "#0F172A",
+      "text_accent": "#1E3A8A",
+      "error_border": "#1E40AF",
+      "border_soft": "#BFDBFE",
+      "border_mid": "#93C5FD",
+      "surface_tint": "#EBF3FB"
+    },
+    "forbidden": ["#000000", "red", "green", "yellow", "orange", "purple", "neutral-grey"]
+  },
+  "privacy_guarantee": {
+    "telemetry": false,
+    "analytics": false,
+    "ads": false,
+    "external_ui_cdns": false,
+    "secrets_in_repo": false
+  },
+  "security_defaults": {
+    "kill_switch": true,
+    "block_ipv6": true,
+    "dns_protocol": "DoH",
+    "dns_primary": "https://1.1.1.1/dns-query",
+    "dns_secondary": "https://dns.quad9.net/dns-query",
+    "split_tunneling": false,
+    "preferred_protocol": "WG"
+  },
+  "decisions": [
+    {
+      "id": "ADR-001",
+      "title": "Single Rust core shared across Desktop and Android",
+      "status": "accepted",
+      "rationale": "Compile core as rlib/cdylib/staticlib to avoid duplicating parsers, checks, DB, and tunnel state machine."
+    },
+    {
+      "id": "ADR-002",
+      "title": "Aggressive size and RAM Cargo release profile",
+      "status": "accepted",
+      "rationale": "opt-level=z, lto=true, codegen-units=1, strip=true, panic=abort keeps binary small and runtime RSS within target budgets."
+    },
+    {
+      "id": "ADR-003",
+      "title": "Tauri v2 with offline Vanilla HTML/CSS/JS UI",
+      "status": "accepted",
+      "rationale": "Lower memory overhead than bundled Electron/Chromium frameworks and zero external network dependencies."
+    },
+    {
+      "id": "ADR-004",
+      "title": "SQLite WAL with bounded memory cache",
+      "status": "accepted",
+      "rationale": "cache_size=-2000 (~2 MB cap), temp_store=MEMORY, parameterized SQL, local_logs capped at 5000 rows."
+    },
+    {
+      "id": "ADR-005",
+      "title": "Live server feeds only, zero fabricated node lists",
+      "status": "accepted",
+      "rationale": "VPNGate public CSV/Base64 feed, optional GitHub raw lists, Cloudflare WARP reg, and user config import; failures return explicit errors."
+    },
+    {
+      "id": "ADR-006",
+      "title": "Strict blue-and-white visual system enforced by E2E audit",
+      "status": "accepted",
+      "rationale": "Playwright getComputedStyle check rejects black, red, green, yellow, and muddy neutral greys across all 3 screens."
+    },
+    {
+      "id": "ADR-007",
+      "title": "Safe JNI boundary with panic isolation",
+      "status": "accepted",
+      "rationale": "jni_bridge.rs wraps calls in std::panic::catch_unwind and returns JSON errors to prevent JVM crashes."
+    },
+    {
+      "id": "ADR-008",
+      "title": "Offline CI log compression via headroom-ai",
+      "status": "accepted",
+      "rationale": "HEADROOM_OFFLINE=1 prevents telemetry/downloads and reports exact tokens_before/tokens_after/tokens_saved while preserving ERROR/FATAL/PANIC lines."
+    }
+  ],
+  "active_skills": [
+    "rust-pro",
+    "rust-async-patterns",
+    "database-optimizer",
+    "security-auditor",
+    "tauri-development",
+    "android-jetpack-compose-expert",
+    "playwright-cli",
+    "everything-claude-code",
+    "humanizer",
+    "caveman",
+    "headroom",
+    "claude-mem",
+    "graphify",
+    "github-mcp-server",
+    "claude-skills",
+    "skill-visibility"
+  ]
+}

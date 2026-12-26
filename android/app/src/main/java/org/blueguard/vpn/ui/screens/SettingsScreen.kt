@@ -1,0 +1,503 @@
+package org.blueguard.vpn.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.unit.dp
+import org.blueguard.vpn.core.AppSettings
+import org.blueguard.vpn.core.DnsProtocol
+import org.blueguard.vpn.core.ProtocolKind
+import org.blueguard.vpn.ui.VpnUiState
+import org.blueguard.vpn.ui.theme.BlueGuardColors
+
+@Composable
+fun SettingsScreen(
+    uiState: VpnUiState,
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
+    onSaveDns: (DnsProtocol, String, String) -> Unit,
+    onSaveSplitRules: (String, String) -> Unit,
+    onExportLogs: () -> Unit,
+    onDismissLogs: () -> Unit,
+    onClearLogs: () -> Unit,
+    onDismissError: () -> Unit,
+    onDismissInfo: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val settings = uiState.settings
+    var appsInput by remember { mutableStateOf(settings.splitExcludedApps.joinToString("\n")) }
+    var domainsInput by remember { mutableStateOf(settings.splitExcludedDomains.joinToString("\n")) }
+    var dnsPrimaryInput by remember { mutableStateOf(settings.dnsPrimary) }
+    var dnsSecondaryInput by remember { mutableStateOf(settings.dnsSecondary) }
+    var dnsProtocolDraft by remember { mutableStateOf(settings.dnsProtocol) }
+
+    LaunchedEffect(settings.dnsPrimary, settings.dnsSecondary, settings.dnsProtocol) {
+        dnsPrimaryInput = settings.dnsPrimary
+        dnsSecondaryInput = settings.dnsSecondary
+        dnsProtocolDraft = settings.dnsProtocol
+    }
+
+    LaunchedEffect(settings.splitExcludedApps, settings.splitExcludedDomains) {
+        appsInput = settings.splitExcludedApps.joinToString("\n")
+        domainsInput = settings.splitExcludedDomains.joinToString("\n")
+    }
+
+    val clipboardManager = LocalClipboardManager.current
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(BlueGuardColors.Background),
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Text(
+                text = "Настройки",
+                style = MaterialTheme.typography.headlineSmall,
+                color = BlueGuardColors.OnBackground
+            )
+        }
+
+        if (!uiState.errorMessage.isNullOrBlank()) {
+            item {
+                ErrorBanner(message = uiState.errorMessage, onDismiss = onDismissError)
+            }
+        } else if (!uiState.infoMessage.isNullOrBlank()) {
+            item {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    color = BlueGuardColors.SecondaryContainer
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = uiState.infoMessage,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BlueGuardColors.OnSurfaceVariant
+                        )
+                        Text(
+                            text = "ОК",
+                            modifier = Modifier.clickable(onClick = onDismissInfo),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = BlueGuardColors.Primary
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SettingsCard(title = "Подключение и защита") {
+                ToggleRow(
+                    title = "Автоподключение при старте",
+                    subtitle = "Поднимать туннель к выбранному серверу при открытии",
+                    checked = settings.autoConnect,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings { it.copy(autoConnect = checked) }
+                    }
+                )
+                BlueDivider()
+                ToggleRow(
+                    title = "Kill Switch",
+                    subtitle = "Блокировать трафик мимо VPN через системный режим VpnService",
+                    checked = settings.killSwitch,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings { it.copy(killSwitch = checked) }
+                    }
+                )
+                BlueDivider()
+                ToggleRow(
+                    title = "Блокировка IPv6-утечек",
+                    subtitle = "Направлять весь IPv6-трафик внутрь туннеля",
+                    checked = settings.blockIpv6,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings { it.copy(blockIpv6 = checked) }
+                    }
+                )
+                BlueDivider()
+                ToggleRow(
+                    title = "Split Tunneling",
+                    subtitle = "Исключать выбранные приложения и домены из туннеля",
+                    checked = settings.splitTunneling,
+                    onCheckedChange = { checked ->
+                        onUpdateSettings { it.copy(splitTunneling = checked) }
+                    }
+                )
+
+                if (settings.splitTunneling) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    SettingsTextField(
+                        value = appsInput,
+                        onValueChange = { appsInput = it },
+                        label = "Исключённые приложения (пакеты)",
+                        placeholder = "org.example.bank",
+                        singleLine = false
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsTextField(
+                        value = domainsInput,
+                        onValueChange = { domainsInput = it },
+                        label = "Исключённые домены",
+                        placeholder = "example.local, lan",
+                        singleLine = false
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = { onSaveSplitRules(appsInput, domainsInput) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlueGuardColors.Primary,
+                            contentColor = BlueGuardColors.White
+                        )
+                    ) {
+                        Text(text = "Сохранить исключения")
+                    }
+                }
+            }
+        }
+
+        item {
+            SettingsCard(title = "Предпочтительный протокол") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ProtocolKind.entries.forEach { proto ->
+                        val selected = settings.preferredProtocol == proto
+                        SegmentOption(
+                            label = proto.wireName,
+                            selected = selected,
+                            onClick = {
+                                onUpdateSettings { it.copy(preferredProtocol = proto) }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            SettingsCard(title = "Зашифрованный DNS") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    DnsProtocol.entries.forEach { dnsProto ->
+                        SegmentOption(
+                            label = dnsProto.name,
+                            selected = dnsProtocolDraft == dnsProto,
+                            onClick = {
+                                dnsProtocolDraft = dnsProto
+                                if (dnsProto == DnsProtocol.DoH && !dnsPrimaryInput.startsWith("https://")) {
+                                    dnsPrimaryInput = "https://1.1.1.1/dns-query"
+                                    dnsSecondaryInput = "https://dns.quad9.net/dns-query"
+                                } else if (dnsProto == DnsProtocol.DoT && dnsPrimaryInput.startsWith("https://")) {
+                                    dnsPrimaryInput = "1.1.1.1:853"
+                                    dnsSecondaryInput = "9.9.9.9:853"
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                SettingsTextField(
+                    value = dnsPrimaryInput,
+                    onValueChange = { dnsPrimaryInput = it },
+                    label = "Основной DNS",
+                    placeholder = if (dnsProtocolDraft == DnsProtocol.DoH) {
+                        "https://1.1.1.1/dns-query"
+                    } else {
+                        "1.1.1.1:853"
+                    },
+                    singleLine = true
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                SettingsTextField(
+                    value = dnsSecondaryInput,
+                    onValueChange = { dnsSecondaryInput = it },
+                    label = "Резервный DNS",
+                    placeholder = if (dnsProtocolDraft == DnsProtocol.DoH) {
+                        "https://dns.quad9.net/dns-query"
+                    } else {
+                        "9.9.9.9:853"
+                    },
+                    singleLine = true
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = { onSaveDns(dnsProtocolDraft, dnsPrimaryInput, dnsSecondaryInput) },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BlueGuardColors.Primary,
+                        contentColor = BlueGuardColors.White
+                    )
+                ) {
+                    Text(text = "Сохранить DNS")
+                }
+            }
+        }
+
+        item {
+            SettingsCard(title = "Локальные логи") {
+                Text(
+                    text = "Хранятся только на устройстве. Без телеметрии и отправки во внешние сервисы.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onExportLogs,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlueGuardColors.Primary,
+                            contentColor = BlueGuardColors.White
+                        )
+                    ) {
+                        Text(text = "Экспорт логов")
+                    }
+
+                    OutlinedButton(
+                        onClick = onClearLogs,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BlueGuardColors.ErrorBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = BlueGuardColors.OnSurfaceVariant
+                        )
+                    ) {
+                        Text(text = "Очистить логи")
+                    }
+                }
+            }
+        }
+    }
+
+    val logs = uiState.exportedLogs
+    if (logs != null) {
+        AlertDialog(
+            onDismissRequest = onDismissLogs,
+            containerColor = BlueGuardColors.Background,
+            titleContentColor = BlueGuardColors.OnBackground,
+            title = { Text(text = "Локальные логи") },
+            text = {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    color = BlueGuardColors.SurfaceVariant,
+                    border = BorderStroke(1.dp, BlueGuardColors.SecondaryContainer)
+                ) {
+                    Text(
+                        text = logs,
+                        modifier = Modifier
+                            .padding(10.dp)
+                            .verticalScroll(rememberScrollState()),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.OnBackground
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboardManager.setText(AnnotatedString(logs))
+                        onDismissLogs()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BlueGuardColors.Primary,
+                        contentColor = BlueGuardColors.White
+                    )
+                ) {
+                    Text(text = "Скопировать")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissLogs) {
+                    Text(text = "Закрыть", color = BlueGuardColors.OnSurfaceVariant)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = BlueGuardColors.SurfaceVariant,
+        border = BorderStroke(1.dp, BlueGuardColors.SecondaryContainer)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = BlueGuardColors.OnSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            content()
+        }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = BlueGuardColors.OnBackground
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = BlueGuardColors.OnSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = BlueGuardColors.White,
+                checkedTrackColor = BlueGuardColors.Primary,
+                checkedBorderColor = BlueGuardColors.Primary,
+                uncheckedThumbColor = BlueGuardColors.Primary,
+                uncheckedTrackColor = BlueGuardColors.Background,
+                uncheckedBorderColor = BlueGuardColors.SoftBorder
+            )
+        )
+    }
+}
+
+@Composable
+private fun SegmentOption(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) BlueGuardColors.Primary else BlueGuardColors.Background,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) BlueGuardColors.Primary else BlueGuardColors.SoftBorder
+        )
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(vertical = 8.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) BlueGuardColors.White else BlueGuardColors.OnSurfaceVariant,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun SettingsTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String,
+    singleLine: Boolean
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 2,
+        maxLines = if (singleLine) 1 else 4,
+        shape = RoundedCornerShape(10.dp),
+        label = { Text(text = label, color = BlueGuardColors.OnSurfaceVariant) },
+        placeholder = { Text(text = placeholder, color = BlueGuardColors.SubtleBlue) },
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = BlueGuardColors.Primary,
+            unfocusedBorderColor = BlueGuardColors.SoftBorder,
+            focusedContainerColor = BlueGuardColors.Background,
+            unfocusedContainerColor = BlueGuardColors.Background,
+            focusedTextColor = BlueGuardColors.OnBackground,
+            unfocusedTextColor = BlueGuardColors.OnBackground,
+            cursorColor = BlueGuardColors.Primary
+        )
+    )
+}
+
+@Composable
+private fun BlueDivider() {
+    HorizontalDivider(
+        modifier = Modifier.padding(vertical = 6.dp),
+        thickness = 1.dp,
+        color = BlueGuardColors.SecondaryContainer
+    )
+}

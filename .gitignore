@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/target/
+Cargo.lock
+
+# Desktop / Node
+node_modules/
+**/node_modules/
+desktop/src-tauri/wintun.dll
+desktop/src-tauri/gen/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/jniLibs/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Local DB, logs, screenshots, graph cache
+*.db
+*.db-wal
+*.db-shm
+*.log
+graphify-out/
+.playwright-cli/
+.env
+.env.*

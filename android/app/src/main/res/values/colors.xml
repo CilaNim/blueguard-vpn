@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_white">#FFFFFF</color>
+    <color name="surface_alt">#F4F8FC</color>
+    <color name="primary_cobalt">#0F52BA</color>
+    <color name="primary_active">#1D4ED8</color>
+    <color name="secondary_azure">#3B82F6</color>
+    <color name="secondary_container">#DBEAFE</color>
+    <color name="text_navy">#0F172A</color>
+    <color name="text_accent">#1E3A8A</color>
+    <color name="border_deep">#1E40AF</color>
+</resources>

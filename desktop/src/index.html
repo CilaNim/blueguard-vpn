@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BlueGuard VPN</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" class="icon icon-shield">
+            <path class="shield-body" d="M12 2.5L4.5 5.8v5.8c0 4.9 3.2 8.9 7.5 10 4.3-1.1 7.5-5.1 7.5-10V5.8L12 2.5z"></path>
+            <path class="shield-check" d="M8.8 12.3l2.2 2.2 4.4-4.6"></path>
+          </svg>
+        </span>
+        <span class="brand-name">BlueGuard</span>
+      </div>
+
+      <div class="metrics-strip" aria-label="Показатели клиента">
+        <span class="metric-pill" id="ram-pill" title="Использование памяти">RAM: -- MB</span>
+        <span class="metric-pill metric-speed" id="speed-pill" title="Скорость трафика">↑ 0 B/s &nbsp;↓ 0 B/s</span>
+      </div>
+    </header>
+
+    <main class="main-viewport">
+      <!-- Screen 1: Главная -->
+      <section class="screen is-active" id="screen-dashboard" data-screen="dashboard" aria-label="Главная">
+        <div class="dashboard-center">
+          <div class="power-stage" id="power-stage" data-state="disconnected">
+            <span class="pulse-ring pulse-ring-1" aria-hidden="true"></span>
+            <span class="pulse-ring pulse-ring-2" aria-hidden="true"></span>
+            <span class="connect-spinner" aria-hidden="true"></span>
+            <button
+              type="button"
+              class="power-button"
+              id="power-btn"
+              aria-label="Подключить или отключить VPN"
+              aria-pressed="false"
+            >
+              <svg viewBox="0 0 24 24" class="power-icon" aria-hidden="true">
+                <path d="M12 3.5v8"></path>
+                <path d="M6.8 6.8a7.8 7.8 0 1 0 10.4 0"></path>
+              </svg>
+            </button>
+          </div>
+
+          <h1 class="status-title" id="status-title">Отключено</h1>
+          <p class="status-subtitle" id="status-subtitle">Нажмите, чтобы включить туннель</p>
+
+          <div class="ip-readout" id="ip-readout">
+            <span class="ip-label">Внешний IP:</span>
+            <span class="ip-value" id="external-ip-value">определяем...</span>
+            <button type="button" class="ip-refresh-btn" id="refresh-ip-btn" aria-label="Обновить внешний IP" title="Обновить внешний IP">
+              <svg viewBox="0 0 24 24" class="icon icon-xs" aria-hidden="true">
+                <path d="M20 12a8 8 0 1 1-2.3-5.7"></path>
+                <path d="M20 4.5V9h-4.5"></path>
+              </svg>
+            </button>
+          </div>
+
+          <div class="uptime-line" id="uptime-line" hidden>Время в сети: <span id="uptime-value">00:00:00</span></div>
+
+          <div class="banner banner-error" id="dashboard-error" role="alert" hidden></div>
+        </div>
+
+        <div class="dashboard-bottom">
+          <button type="button" class="selected-server-card" id="selected-server-card">
+            <span class="iso-badge" id="selected-server-iso">--</span>
+            <span class="server-card-meta">
+              <span class="server-card-country" id="selected-server-name">Выберите сервер</span>
+              <span class="server-card-sub" id="selected-server-sub">Откройте список стран</span>
+            </span>
+            <span class="server-card-right">
+              <span class="proto-badge" id="selected-server-proto" hidden>OVPN</span>
+              <span class="rtt-pill" id="selected-server-rtt" hidden>-- ms</span>
+              <svg viewBox="0 0 24 24" class="icon icon-sm chevron-icon" aria-hidden="true">
+                <path d="M9 6l6 6-6 6"></path>
+              </svg>
+            </span>
+          </button>
+
+          <div class="protection-badges" aria-label="Статус защиты">
+            <span class="guard-badge is-on" id="badge-kill-switch">Kill Switch</span>
+            <span class="guard-badge is-on" id="badge-dns">DoH DNS</span>
+            <span class="guard-badge is-on" id="badge-ipv6">IPv6 Guard</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Screen 2: Страны -->
+      <section class="screen" id="screen-countries" data-screen="countries" aria-label="Страны" hidden>
+        <div class="countries-controls">
+          <label class="search-box" for="server-search">
+            <svg viewBox="0 0 24 24" class="icon icon-sm search-icon" aria-hidden="true">
+              <circle cx="11" cy="11" r="6.5"></circle>
+              <path d="M16.2 16.2L20.5 20.5"></path>
+            </svg>
+            <input
+              type="search"
+              id="server-search"
+              class="search-input"
+              placeholder="Поиск по стране или коду (DE, JP, US)"
+              autocomplete="off"
+            >
+          </label>
+
+          <div class="chip-row" id="protocol-chips" role="group" aria-label="Фильтр по протоколу">
+            <button type="button" class="chip is-active" data-protocol="ALL">Все</button>
+            <button type="button" class="chip" data-protocol="WG">WG</button>
+            <button type="button" class="chip" data-protocol="VLESS">VLESS</button>
+            <button type="button" class="chip" data-protocol="SS">SS</button>
+            <button type="button" class="chip" data-protocol="OVPN">OVPN</button>
+          </div>
+
+          <div class="action-row">
+            <button type="button" class="btn btn-primary" id="refresh-servers-btn">
+              <svg viewBox="0 0 24 24" class="icon icon-xs" aria-hidden="true">
+                <path d="M20 12a8 8 0 1 1-2.3-5.7"></path>
+                <path d="M20 4.5V9h-4.5"></path>
+              </svg>
+              <span>Обновить список серверов</span>
+            </button>
+            <button type="button" class="btn btn-secondary" id="open-import-btn">
+              <svg viewBox="0 0 24 24" class="icon icon-xs" aria-hidden="true">
+                <path d="M12 4.5v11"></path>
+                <path d="M7.5 11L12 15.5 16.5 11"></path>
+                <path d="M5 19.5h14"></path>
+              </svg>
+              <span>Импорт конфига</span>
+            </button>
+          </div>
+
+          <div class="progress-card" id="refresh-progress-card" hidden>
+            <div class="progress-header">
+              <span class="progress-stage" id="refresh-stage-text">Загрузка списка узлов...</span>
+              <span class="progress-stats" id="refresh-stats-text">0/0 · 0%</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="refresh-progress-track">
+              <div class="progress-fill" id="refresh-progress-fill"></div>
+            </div>
+          </div>
+
+          <div class="banner" id="countries-notice" role="status" hidden></div>
+        </div>
+
+        <div class="server-list" id="server-list" role="list"></div>
+      </section>
+
+      <!-- Screen 3: Настройки -->
+      <section class="screen" id="screen-settings" data-screen="settings" aria-label="Настройки" hidden>
+        <div class="settings-scroll">
+          <div class="settings-card">
+            <h2 class="settings-heading">Соединение</h2>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Автоподключение при старте</span>
+                <span class="setting-desc">Подключаться к последнему серверу при запуске</span>
+              </div>
+              <button type="button" class="switch" role="switch" aria-checked="false" id="toggle-auto-connect" aria-label="Автоподключение при старте">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Kill Switch</span>
+                <span class="setting-desc">Блокировать трафик, если туннель оборвался</span>
+              </div>
+              <button type="button" class="switch is-on" role="switch" aria-checked="true" id="toggle-kill-switch" aria-label="Kill Switch">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Блокировка IPv6-утечек</span>
+                <span class="setting-desc">Запрещать прямой IPv6-трафик мимо VPN</span>
+              </div>
+              <button type="button" class="switch is-on" role="switch" aria-checked="true" id="toggle-ipv6" aria-label="Блокировка IPv6-утечек">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Split Tunneling</span>
+                <span class="setting-desc">Пускать выбранные приложения и домены напрямую</span>
+              </div>
+              <button type="button" class="switch" role="switch" aria-checked="false" id="toggle-split" aria-label="Split Tunneling">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="split-editor" id="split-editor" hidden>
+              <label class="field">
+                <span class="field-label">Исключённые приложения (по одному в строке)</span>
+                <textarea id="split-apps-input" class="textarea-input" rows="2" placeholder="telegram.exe&#10;firefox.exe"></textarea>
+              </label>
+              <label class="field">
+                <span class="field-label">Исключённые домены (по одному в строке)</span>
+                <textarea id="split-domains-input" class="textarea-input" rows="2" placeholder="localhost&#10;lan.local"></textarea>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-card">
+            <h2 class="settings-heading">Протокол и DNS</h2>
+
+            <div class="field">
+              <span class="field-label">Предпочитаемый протокол</span>
+              <div class="segmented" id="preferred-protocol-group" role="group" aria-label="Предпочитаемый протокол">
+                <button type="button" class="seg-btn is-active" data-proto="WG">WG</button>
+                <button type="button" class="seg-btn" data-proto="VLESS">VLESS</button>
+                <button type="button" class="seg-btn" data-proto="SS">SS</button>
+                <button type="button" class="seg-btn" data-proto="OVPN">OVPN</button>
+              </div>
+            </div>
+
+            <div class="field">
+              <span class="field-label">Режим DNS</span>
+              <div class="segmented" id="dns-mode-group" role="group" aria-label="Режим DNS">
+                <button type="button" class="seg-btn is-active" data-dns-mode="DoH">DoH</button>
+                <button type="button" class="seg-btn" data-dns-mode="DoT">DoT</button>
+              </div>
+            </div>
+
+            <label class="field">
+              <span class="field-label">Основной DNS</span>
+              <input type="text" id="dns-primary-input" class="text-input" value="https://1.1.1.1/dns-query" autocomplete="off">
+            </label>
+
+            <label class="field">
+              <span class="field-label">Резервный DNS</span>
+              <input type="text" id="dns-secondary-input" class="text-input" value="https://dns.quad9.net/dns-query" autocomplete="off">
+            </label>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-heading-row">
+              <h2 class="settings-heading">Локальные логи</h2>
+              <span class="save-badge" id="settings-saved-badge" hidden>Сохранено</span>
+            </div>
+            <p class="setting-desc logs-hint">Журнал хранится только на вашем устройстве и никуда не отправляется.</p>
+
+            <div class="action-row logs-actions">
+              <button type="button" class="btn btn-secondary" id="export-logs-btn">Экспорт логов</button>
+              <button type="button" class="btn btn-outline-strong" id="clear-logs-btn">Очистить логи</button>
+            </div>
+
+            <div class="inline-confirm" id="clear-logs-confirm" hidden>
+              <span class="inline-confirm-text">Удалить все записи журнала?</span>
+              <div class="inline-confirm-actions">
+                <button type="button" class="btn btn-primary btn-sm" id="confirm-clear-logs-btn">Очистить</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="cancel-clear-logs-btn">Отмена</button>
+              </div>
+            </div>
+
+            <div class="banner" id="logs-notice" role="status" hidden></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <nav class="bottom-nav" aria-label="Навигация">
+      <button type="button" class="nav-tab is-active" data-tab="dashboard" aria-current="page">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" class="icon icon-md" aria-hidden="true">
+            <path d="M12 3.2L5 6.2v5.2c0 4.5 3 8.1 7 9.4 4-1.3 7-4.9 7-9.4V6.2L12 3.2z"></path>
+          </svg>
+        </span>
+        <span class="nav-label">Главная</span>
+      </button>
+
+      <button type="button" class="nav-tab" data-tab="countries">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" class="icon icon-md" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5"></circle>
+            <path d="M3.8 12h16.4"></path>
+            <path d="M12 3.5a13 13 0 0 1 0 17"></path>
+            <path d="M12 3.5a13 13 0 0 0 0 17"></path>
+          </svg>
+        </span>
+        <span class="nav-label">Страны</span>
+      </button>
+
+      <button type="button" class="nav-tab" data-tab="settings">
+        <span class="nav-icon-wrap">
+          <svg viewBox="0 0 24 24" class="icon icon-md" aria-hidden="true">
+            <path d="M4 7h9"></path>
+            <path d="M17 7h3"></path>
+            <circle cx="15" cy="7" r="2"></circle>
+            <path d="M4 12h3"></path>
+            <path d="M11 12h9"></path>
+            <circle cx="9" cy="12" r="2"></circle>
+            <path d="M4 17h11"></path>
+            <path d="M19 17h1"></path>
+            <circle cx="17" cy="17" r="2"></circle>
+          </svg>
+        </span>
+        <span class="nav-label">Настройки</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Import Modal -->
+  <div class="modal-backdrop" id="import-modal" role="dialog" aria-modal="true" aria-labelledby="import-modal-title" hidden>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 class="modal-title" id="import-modal-title">Импорт конфига</h2>
+        <button type="button" class="icon-close-btn" id="close-import-btn" aria-label="Закрыть окно">
+          <svg viewBox="0 0 24 24" class="icon icon-sm" aria-hidden="true">
+            <path d="M6 6l12 12"></path>
+            <path d="M18 6L6 18"></path>
+          </svg>
+        </button>
+      </div>
+      <p class="modal-hint">Вставьте конфигурацию WireGuard (.conf), OpenVPN (.ovpn) либо ссылки vless:// или ss:// (можно несколько через новую строку).</p>
+      <textarea
+        id="import-textarea"
+        class="textarea-input modal-textarea"
+        rows="7"
+        placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = host:51820&#10;&#10;или vless://uuid@host:443?security=tls#DE"
+      ></textarea>
+      <div class="banner banner-error" id="import-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="cancel-import-btn">Отмена</button>
+        <button type="button" class="btn btn-primary" id="submit-import-btn">Добавить</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>

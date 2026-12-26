@@ -1,0 +1,16 @@
+{
+  "name": "blueguard-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "BlueGuard VPN desktop client (Tauri v2 + offline blue-and-white UI)",
+  "type": "module",
+  "scripts": {
+    "preview": "node scripts/dev_server.mjs",
+    "test:e2e": "node tests/ui.spec.mjs",
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0",
+    "playwright": "^1.49.0"
+  }
+}

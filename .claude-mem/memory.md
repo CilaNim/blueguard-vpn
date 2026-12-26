@@ -1,0 +1,61 @@
+# BlueGuard VPN — persistent memory
+
+## Architecture
+- Monorepo: `core/` (Rust 2021 `blueguard-core`), `desktop/` (Tauri v2 + offline HTML/CSS/JS), `android/` (Kotlin 2.0 + Compose Material 3 + `VpnService`), `.github/workflows/`, `scripts/`, `docs/`.
+- Single core crate compiled as `rlib`, `cdylib`, `staticlib`. Desktop links via Cargo path dep; Android loads `libblueguard_core.so` (`arm64-v8a`) over JNI (`org.blueguard.vpn.core.NativeBridge`).
+- Protocols: `WG` (boringtun + x25519-dalek), `VLESS` (v0 TCP), `SS` (SIP002 + legacy), `OVPN` (VPNGate CSV + Base64 `.ovpn`).
+- Storage: local SQLite WAL (`PRAGMA journal_mode=WAL; synchronous=NORMAL; cache_size=-2000; temp_store=MEMORY`), bounded `local_logs` (5000 rows).
+- No fake server IPs: live fetch from `https://www.vpngate.net/api/iphone/`, configurable GitHub raw lists, Cloudflare WARP registration, manual config import.
+
+## Strict Palette (Blue & White only)
+- Backgrounds: `#FFFFFF`, `#F4F8FC`
+- Primary / active: `#0F52BA`, `#1D4ED8`
+- Secondary / hover / badges: `#3B82F6`, `#DBEAFE`
+- Text on white: `#0F172A`, `#1E3A8A`
+- Error / disconnect: `#FFFFFF` fill + `#1E40AF` border, or `#1E3A8A` fill + `#FFFFFF` text
+- Soft blue borders/shadows only: `#BFDBFE`, `#93C5FD`, `#EBF3FB`, `rgba(15, 82, 186, 0.12)`
+- Forbidden: `#000000`, red, green, yellow, orange, purple, neutral greys (`#333`, `#666`, `#888`, `#ccc`).
+
+## RAM Budgets
+- Desktop active window: `25–38 MB`
+- Desktop tray idle: `12–18 MB`
+- Android active service + UI: `35–55 MB`
+
+## Cargo Release Profile
+- `opt-level = "z"`
+- `lto = true`
+- `codegen-units = 1`
+- `strip = true`
+- `panic = "abort"`
+
+## Security & Privacy Defaults
+- Zero telemetry, zero analytics, zero ads, zero trackers, zero external UI CDNs/fonts.
+- `kill_switch = true` (RAII `KillSwitchGuard`; dry-run honored via `BLUEGUARD_DRY_RUN=1`).
+- `block_ipv6 = true` (firewall rule + Android IPv6 blackhole route).
+- DNS: `DoH` (`https://1.1.1.1/dns-query`, `https://dns.quad9.net/dns-query`) or `DoT` (TCP:853).
+- Split Tunneling: domain suffix + app package exclusion list.
+- Zero secrets/PATs committed (`.github/mcp-github.json` uses `<YOUR_GITHUB_PAT>`).
+- Zero `.unwrap()` / `.expect()` in prod Rust; JNI wrapped in `std::panic::catch_unwind`.
+
+## Local Environment Notes
+- Node `v26.15.0` available locally (`scripts/verify_live_feeds.mjs`, `desktop/scripts/dev_server.mjs`).
+- `rustc`/`cargo`, `python`, `java`/`gradle`/Android SDK, `graphify` CLI not installed locally; CI workflows run full checks on GitHub Actions.
+- Headroom runs offline (`HEADROOM_OFFLINE=1`) via `scripts/compress_logs.py`.
+
+## Active Skills (16)
+1. `rust-pro` — idiomatic Rust 2021 core, types, lifetimes, zero prod unwrap.
+2. `rust-async-patterns` — Tokio runtime, semaphore RTT probes, watch shutdown.
+3. `database-optimizer` — SQLite WAL, indexes, bounded memory cache, parameterized SQL.
+4. `security-auditor` — leak guards, kill switch RAII, CSP/capabilities, secret scan.
+5. `tauri-development` — Tauri v2 tray, IPC commands, minimal window capabilities.
+6. `android-jetpack-compose-expert` — Compose Material 3, MVI StateFlow, VpnService.
+7. `playwright-cli` — E2E flow checks, `getComputedStyle` palette audit, screenshots.
+8. `everything-claude-code` — TDD, E2E verification, security review workflow.
+9. `humanizer` — plain Russian docs and UI labels without AI filler.
+10. `caveman` — concise high-signal memory notes and status updates.
+11. `headroom` — offline log compression keeping ERROR/FATAL/PANIC lines.
+12. `claude-mem` — `.claude-mem/memory.md` and `decisions.json` persistence.
+13. `graphify` — `scripts/build_graph.ps1` + `docs/architecture-graph.json`.
+14. `github-mcp-server` — `.github/mcp-github.json` remote MCP config template.
+15. `claude-skills` — unified engineering pack backing specialist standards.
+16. `skill-visibility` — active skill surfacing in focus updates and summaries.

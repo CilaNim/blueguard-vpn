@@ -1,0 +1,16 @@
+[package]
+name = "blueguard-desktop"
+version = "1.0.0"
+edition = "2021"
+description = "BlueGuard VPN desktop shell built with Tauri v2"
+license = "MIT"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+blueguard-core = { path = "../../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["sync", "rt-multi-thread", "macros"] }
