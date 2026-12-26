@@ -251,7 +251,12 @@ object PaymentApps {
             synchronized(stateLock) {
                 val hadHistory = lastEventTs > 0L
                 val reuseWindow = hadHistory && lastEventTs <= end && end - lastEventTs < 600_000L
-                val start = if (reuseWindow) lastEventTs else end - 60_000L
+                if (!reuseWindow) {
+                    // Clear stale app state across fresh lookups, >10m gaps, or NTP backward clock jumps
+                    lastForegroundPkg = null
+                    lastEventTs = 0L
+                }
+                val start = if (reuseWindow) lastEventTs else end - 300_000L
                 val baselineTs = if (reuseWindow) lastEventTs else 0L
 
                 val events = usm.queryEvents(start, end)
@@ -263,7 +268,7 @@ object PaymentApps {
                         val pkg = event.packageName
                         if (pkg.isNullOrBlank() || pkg in IGNORED_PACKAGES) continue
                         val ts = event.timeStamp
-                        if (baselineTs > 0L && ts <= baselineTs) continue
+                        if (baselineTs > 0L && ts < baselineTs) continue
 
                         val isForeground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             event.eventType == UsageEvents.Event.ACTIVITY_RESUMED
@@ -291,8 +296,6 @@ object PaymentApps {
                 }
                 if (maxTsSeen > 0L) {
                     lastEventTs = maxTsSeen
-                } else if (!reuseWindow) {
-                    lastEventTs = 0L
                 }
 
                 if (lastForegroundPkg != null) return lastForegroundPkg
@@ -300,13 +303,14 @@ object PaymentApps {
 
                 // Strict fallback only when UsageEvents yielded no history yet:
                 // require lastTimeUsed strictly inside the last 5 minutes (not earlier that day).
+                // Never latch the fallback result into lastForegroundPkg so stale buckets cannot stick.
                 val windowStart = end - 300_000L
                 val stats = usm.queryUsageStats(
                     UsageStatsManager.INTERVAL_DAILY,
                     windowStart,
                     end
                 )
-                val recentPkg = stats
+                stats
                     ?.filter {
                         !it.packageName.isNullOrBlank() &&
                             it.packageName !in IGNORED_PACKAGES &&
@@ -314,10 +318,6 @@ object PaymentApps {
                     }
                     ?.maxByOrNull { it.lastTimeUsed }
                     ?.packageName
-                if (recentPkg != null) {
-                    lastForegroundPkg = recentPkg
-                }
-                recentPkg
             }
         } catch (_: Throwable) {
             null

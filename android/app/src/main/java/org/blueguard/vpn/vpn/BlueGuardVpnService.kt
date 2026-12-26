@@ -28,6 +28,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.decodeFromString
 import org.blueguard.vpn.MainActivity
 import org.blueguard.vpn.R
@@ -41,6 +42,7 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -66,8 +68,11 @@ class BlueGuardVpnService : VpnService() {
     private val engineLock = Any()
     private val processGeneration = AtomicLong(0L)
     private val networkChangePending = AtomicBoolean(false)
+    private val availablePhysicalNetworks = ConcurrentHashMap.newKeySet<Network>()
     private val statePrefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
 
+    @Volatile
+    private var serviceDestroyed: Boolean = false
     @Volatile
     private var activeJob: Job? = null
     @Volatile
@@ -76,6 +81,8 @@ class BlueGuardVpnService : VpnService() {
     private var singBoxProcess: Process? = null
     @Volatile
     private var tproxyRunning: Boolean = false
+    @Volatile
+    private var openVpnRunning: Boolean = false
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
@@ -148,6 +155,13 @@ class BlueGuardVpnService : VpnService() {
             else -> {
                 val savedId = activeServerId ?: loadPersistedActiveServerId()
                 if (!userDisconnectRequested && !savedId.isNullOrBlank()) {
+                    if (VpnService.prepare(this) != null) {
+                        activeServerId = null
+                        persistActiveServerId(null)
+                        VpnRuntimeState.setDisconnected()
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     activeServerId = savedId
                     pausedForPayment = false
                     PaymentApps.resetForegroundState()
@@ -189,6 +203,7 @@ class BlueGuardVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        serviceDestroyed = true
         unregisterNetworkCallback()
         activeJob?.cancel()
         stopAllEnginesSync()
@@ -364,11 +379,23 @@ class BlueGuardVpnService : VpnService() {
                     "Не удалось запустить sing-box: ${t.message ?: t.javaClass.simpleName}"
                 )
             }
-            singBoxProcess = proc
+            val procAccepted = synchronized(engineLock) {
+                if (serviceDestroyed || userDisconnectRequested) {
+                    false
+                } else {
+                    singBoxProcess = proc
+                    true
+                }
+            }
+            if (!procAccepted) {
+                destroyProcessSafely(proc)
+                return@withLock StartResult.TransientError("Запуск отменён")
+            }
 
             // Drain stdout/stderr bound to this specific Process generation/instance
             val lastOutput = AtomicReference("")
-            serviceScope.launch {
+            val fatalOutput = AtomicReference("")
+            val readerJob = serviceScope.launch {
                 try {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
@@ -376,12 +403,14 @@ class BlueGuardVpnService : VpnService() {
                                 lastOutput.set(line.take(180))
                             }
                             if (
-                                line.contains("FATAL", ignoreCase = true) &&
+                                FATAL_LOG_REGEX.containsMatchIn(line) &&
                                 !userDisconnectRequested &&
                                 processGeneration.get() == gen &&
                                 singBoxProcess === proc
                             ) {
-                                VpnRuntimeState.setError(line.take(160))
+                                val clipped = line.take(160)
+                                fatalOutput.set(clipped)
+                                VpnRuntimeState.setError(clipped)
                             }
                         }
                     }
@@ -397,10 +426,18 @@ class BlueGuardVpnService : VpnService() {
                 timeoutMs = 5000L
             )
             if (!ready) {
-                val reason = lastOutput.get().takeIf { it.isNotBlank() }
+                if (!proc.isAlive) {
+                    withTimeoutOrNull(200L) { readerJob.join() }
+                }
+                val reason = fatalOutput.get().takeIf { it.isNotBlank() }
+                    ?: lastOutput.get().takeIf { it.isNotBlank() }
                     ?: "sing-box не запустился на 127.0.0.1:10808"
                 stopAllEnginesSync()
-                return@withLock StartResult.TransientError(reason)
+                return@withLock if (isDeterministicSingBoxError(reason)) {
+                    StartResult.FatalError(reason)
+                } else {
+                    StartResult.TransientError(reason)
+                }
             }
 
             // 5. Establish Android VPN TUN interface (excluding self package so libsingbox.so bypasses TUN)
@@ -409,35 +446,61 @@ class BlueGuardVpnService : VpnService() {
                 stopAllEnginesSync()
                 return@withLock StartResult.TransientError("Android не выдал интерфейс TUN")
             }
-            activeTunPfd = pfd
-            val tunFd = pfd.fd
 
-            // 6. Start hev-socks5-tunnel (in-process lwIP) forwarding 100% of TUN packets -> SOCKS5 -> remote server
-            val started = try {
-                TProxyService.TProxyStartService(tproxyConfigFile.absolutePath, tunFd)
-            } catch (t: Throwable) {
-                stopAllEnginesSync()
-                return@withLock StartResult.TransientError(
-                    "Ошибка запуска TUN-стека: ${t.message ?: t.javaClass.simpleName}"
-                )
+            // 6. Start hev-socks5-tunnel (in-process lwIP) under engineLock to prevent onDestroy() closing fd mid-start
+            val tproxyError = synchronized(engineLock) {
+                if (serviceDestroyed || userDisconnectRequested) {
+                    try {
+                        pfd.close()
+                    } catch (_: Throwable) {
+                    }
+                    "Запуск отменён"
+                } else {
+                    activeTunPfd = pfd
+                    try {
+                        val started = TProxyService.TProxyStartService(tproxyConfigFile.absolutePath, pfd.fd)
+                        if (started) {
+                            tproxyRunning = true
+                            null
+                        } else {
+                            "Не удалось запустить TUN-стек"
+                        }
+                    } catch (t: Throwable) {
+                        "Ошибка запуска TUN-стека: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                }
             }
-            if (!started) {
+            if (tproxyError != null) {
                 stopAllEnginesSync()
-                return@withLock StartResult.TransientError("Не удалось запустить TUN-стек")
+                return@withLock StartResult.TransientError(tproxyError)
             }
-            tproxyRunning = true
             StartResult.Success
         }
 
     private fun startLegacyRustOpenVpn(node: ServerNode, settings: AppSettings): Boolean {
         val pfd = establishTunInterface(settings) ?: return false
-        activeTunPfd = pfd
-        val detachedFd = pfd.detachFd()
-        activeTunPfd = null
+        val detachedFd = synchronized(engineLock) {
+            if (serviceDestroyed || userDisconnectRequested) {
+                try {
+                    pfd.close()
+                } catch (_: Throwable) {
+                }
+                return false
+            }
+            activeTunPfd = pfd
+            val fd = pfd.detachFd()
+            activeTunPfd = null
+            openVpnRunning = true
+            fd
+        }
 
         val response = NativeBridge.startTunnelWithFd(node.id, detachedFd)
         val err = extractNativeError(response)
-        return err == null
+        if (err != null) {
+            openVpnRunning = false
+            return false
+        }
+        return true
     }
 
     private fun establishTunInterface(settings: AppSettings): ParcelFileDescriptor? {
@@ -552,7 +615,7 @@ class BlueGuardVpnService : VpnService() {
             }
 
             val procAlive = if (node.protocol == ProtocolKind.OpenVpn) {
-                true
+                openVpnRunning
             } else {
                 singBoxProcess?.isAlive == true && tproxyRunning && TProxyService.TProxyIsRunning()
             }
@@ -643,29 +706,53 @@ class BlueGuardVpnService : VpnService() {
             val proc = singBoxProcess
             if (proc != null) {
                 try {
-                    proc.destroy()
-                    val exited = proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
-                    if (!exited) {
-                        proc.destroyForcibly()
-                        proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
-                    }
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    try {
-                        proc.destroyForcibly()
-                    } catch (_: Throwable) {
-                    }
-                } catch (_: Throwable) {
+                    destroyProcessSafely(proc)
                 } finally {
                     singBoxProcess = null
                 }
             }
-            try {
-                NativeBridge.stopTunnel()
-            } catch (_: Throwable) {
+            if (openVpnRunning) {
+                try {
+                    NativeBridge.stopTunnel()
+                } catch (_: Throwable) {
+                }
+                openVpnRunning = false
             }
             closeActivePfd()
         }
+    }
+
+    private fun destroyProcessSafely(proc: Process) {
+        val wasInterrupted = Thread.interrupted()
+        try {
+            proc.destroy()
+            val exited = try {
+                proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                false
+            }
+            if (!exited && proc.isAlive) {
+                proc.destroyForcibly()
+                try {
+                    proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                }
+            }
+        } catch (_: Throwable) {
+            try {
+                proc.destroyForcibly()
+            } catch (_: Throwable) {
+            }
+        } finally {
+            if (wasInterrupted) {
+                Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private fun isDeterministicSingBoxError(reason: String): Boolean {
+        val lower = reason.lowercase()
+        return DETERMINISTIC_SINGBOX_ERROR_MARKERS.any { lower.contains(it) }
     }
 
     private fun loadServerNode(serverId: String): ServerNode? {
@@ -753,26 +840,47 @@ class BlueGuardVpnService : VpnService() {
         }
     }
 
-    private fun findActivePhysicalNetwork(cm: ConnectivityManager): Network? {
+    private fun physicalNetworkScore(caps: NetworkCapabilities?): Int {
+        if (caps == null) return -1
+        if (
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        ) {
+            return -1
+        }
+        val validatedBonus = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 100 else 0
+        val transportScore = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 30
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 20
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 10
+            else -> 1
+        }
+        return validatedBonus + transportScore
+    }
+
+    private fun pickBestPhysicalNetwork(
+        cm: ConnectivityManager,
+        candidates: Set<Network>? = null,
+        preferred: Network? = currentUnderlyingNetwork
+    ): Network? {
         return try {
-            val active = cm.activeNetwork
-            if (active != null) {
-                val caps = cm.getNetworkCapabilities(active)
-                if (
-                    caps != null &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                ) {
-                    return active
+            val pool = if (!candidates.isNullOrEmpty()) {
+                candidates.toList()
+            } else {
+                @Suppress("DEPRECATION")
+                cm.allNetworks.toList()
+            }
+            var bestNet: Network? = null
+            var bestScore = -1
+            for (net in pool) {
+                val score = physicalNetworkScore(cm.getNetworkCapabilities(net))
+                if (score < 0) continue
+                if (score > bestScore || (score == bestScore && net == preferred)) {
+                    bestScore = score
+                    bestNet = net
                 }
             }
-            @Suppress("DEPRECATION")
-            cm.allNetworks.firstOrNull { net ->
-                val caps = cm.getNetworkCapabilities(net)
-                caps != null &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            }
+            bestNet
         } catch (_: Throwable) {
             null
         }
@@ -783,18 +891,20 @@ class BlueGuardVpnService : VpnService() {
             val cm = getSystemService(ConnectivityManager::class.java)
                 ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
             val candidate = currentUnderlyingNetwork?.takeIf { net ->
-                val caps = cm.getNetworkCapabilities(net)
-                caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-            } ?: findActivePhysicalNetwork(cm)
+                physicalNetworkScore(cm.getNetworkCapabilities(net)) >= 0
+            } ?: pickBestPhysicalNetwork(cm, availablePhysicalNetworks)
                 ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
             val props = cm.getLinkProperties(candidate)
                 ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+            // Prefer public/global IPv4 DNS from the active physical network to avoid flaky/captive
+            // private router forwarders (e.g. 192.168.1.1); fall back to AdGuard DNS (94.140.14.14).
             val ipv4Dns = props.dnsServers
                 .firstOrNull { addr ->
                     addr is Inet4Address &&
                         !addr.isLoopbackAddress &&
                         !addr.isAnyLocalAddress &&
                         !addr.isLinkLocalAddress &&
+                        !addr.isSiteLocalAddress &&
                         addr.hostAddress?.startsWith("10.8.0.") != true
                 }
                 ?.hostAddress
@@ -804,10 +914,89 @@ class BlueGuardVpnService : VpnService() {
         }
     }
 
+    private fun evaluateUnderlyingNetworkChange(cm: ConnectivityManager, lostTriggered: Boolean) {
+        if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
+        val previous = currentUnderlyingNetwork
+        val wasLost = networkWasLost
+        val best = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, previous)
+
+        if (best == null) {
+            if (wasLost) return
+            reconnectDebounceJob?.cancel()
+            reconnectDebounceJob = serviceScope.launch {
+                delay(NETWORK_LOST_DEBOUNCE_MS)
+                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+                val node = activeNode ?: return@launch
+                val recheck = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, currentUnderlyingNetwork)
+                if (recheck != null) {
+                    if (recheck != currentUnderlyingNetwork || networkWasLost) {
+                        networkWasLost = false
+                        currentUnderlyingNetwork = recheck
+                        networkChangePending.set(true)
+                        updateNotification(
+                            title = "BlueGuard · ${node.countryName}",
+                            text = "Смена сети — переподключение..."
+                        )
+                    }
+                } else {
+                    currentUnderlyingNetwork = null
+                    networkWasLost = true
+                    VpnRuntimeState.setReconnecting(node, "Ожидание сети...")
+                    updateNotification(
+                        title = "BlueGuard · ${node.countryName}",
+                        text = "Ожидание сети..."
+                    )
+                }
+            }
+            return
+        }
+
+        if (previous == null && !wasLost) {
+            currentUnderlyingNetwork = best
+            return
+        }
+
+        if (best == previous && !wasLost) {
+            // Standby network appeared/vanished or previous network flickered back before debounce expired.
+            reconnectDebounceJob?.cancel()
+            return
+        }
+
+        reconnectDebounceJob?.cancel()
+        val debounceMs = if (lostTriggered) NETWORK_LOST_DEBOUNCE_MS else NETWORK_DEBOUNCE_MS
+        reconnectDebounceJob = serviceScope.launch {
+            delay(debounceMs)
+            if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+            val node = activeNode ?: return@launch
+            val settled = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, currentUnderlyingNetwork)
+                ?: return@launch
+            val currentlyLost = networkWasLost
+            if (settled == currentUnderlyingNetwork && !currentlyLost) return@launch
+            networkWasLost = false
+            currentUnderlyingNetwork = settled
+            networkChangePending.set(true)
+            updateNotification(
+                title = "BlueGuard · ${node.countryName}",
+                text = if (currentlyLost) {
+                    "Сеть восстановлена — переподключение..."
+                } else {
+                    "Смена сети — переподключение..."
+                }
+            )
+        }
+    }
+
     private fun registerNetworkCallback() {
         if (networkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
-        currentUnderlyingNetwork = findActivePhysicalNetwork(cm)
+        availablePhysicalNetworks.clear()
+        @Suppress("DEPRECATION")
+        cm.allNetworks.forEach { net ->
+            if (physicalNetworkScore(cm.getNetworkCapabilities(net)) >= 0) {
+                availablePhysicalNetworks.add(net)
+            }
+        }
+        currentUnderlyingNetwork = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, null)
         networkWasLost = false
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
@@ -815,62 +1004,24 @@ class BlueGuardVpnService : VpnService() {
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
-                val previous = currentUnderlyingNetwork
-                val wasLost = networkWasLost
-                if (previous == null && !wasLost) {
-                    currentUnderlyingNetwork = network
-                    return
-                }
-                if (previous == network && !wasLost) return
-
-                reconnectDebounceJob?.cancel()
-                reconnectDebounceJob = serviceScope.launch {
-                    delay(NETWORK_DEBOUNCE_MS)
-                    if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
-                    val node = activeNode ?: return@launch
-                    networkWasLost = false
-                    currentUnderlyingNetwork = network
-                    networkChangePending.set(true)
-                    updateNotification(
-                        title = "BlueGuard · ${node.countryName}",
-                        text = if (wasLost) {
-                            "Сеть восстановлена — переподключение..."
-                        } else {
-                            "Смена сети — переподключение..."
-                        }
-                    )
+                if (physicalNetworkScore(cm.getNetworkCapabilities(network)) >= 0) {
+                    availablePhysicalNetworks.add(network)
+                    evaluateUnderlyingNetworkChange(cm, lostTriggered = false)
                 }
             }
 
-            override fun onLost(network: Network) {
-                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
-                if (currentUnderlyingNetwork != network) return
-
-                reconnectDebounceJob?.cancel()
-                reconnectDebounceJob = serviceScope.launch {
-                    delay(NETWORK_LOST_DEBOUNCE_MS)
-                    if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
-                    val node = activeNode ?: return@launch
-                    val replacement = findActivePhysicalNetwork(cm)
-                    if (replacement != null && replacement != network) {
-                        networkWasLost = false
-                        currentUnderlyingNetwork = replacement
-                        networkChangePending.set(true)
-                        updateNotification(
-                            title = "BlueGuard · ${node.countryName}",
-                            text = "Смена сети — переподключение..."
-                        )
-                    } else if (replacement == null) {
-                        currentUnderlyingNetwork = null
-                        networkWasLost = true
-                        VpnRuntimeState.setReconnecting(node, "Ожидание сети...")
-                        updateNotification(
-                            title = "BlueGuard · ${node.countryName}",
-                            text = "Ожидание сети..."
-                        )
-                    }
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (physicalNetworkScore(networkCapabilities) >= 0) {
+                    availablePhysicalNetworks.add(network)
+                } else {
+                    availablePhysicalNetworks.remove(network)
                 }
+                evaluateUnderlyingNetworkChange(cm, lostTriggered = false)
+            }
+
+            override fun onLost(network: Network) {
+                availablePhysicalNetworks.remove(network)
+                evaluateUnderlyingNetworkChange(cm, lostTriggered = true)
             }
         }
         try {
@@ -883,6 +1034,7 @@ class BlueGuardVpnService : VpnService() {
     private fun unregisterNetworkCallback() {
         reconnectDebounceJob?.cancel()
         reconnectDebounceJob = null
+        availablePhysicalNetworks.clear()
         currentUnderlyingNetwork = null
         networkWasLost = false
         networkChangePending.set(false)
@@ -1023,5 +1175,21 @@ class BlueGuardVpnService : VpnService() {
         private const val NETWORK_DEBOUNCE_MS = 1200L
         private const val NETWORK_LOST_DEBOUNCE_MS = 1500L
         private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+        private val FATAL_LOG_REGEX = Regex("(^|\\s)FATAL([\\[:\\s]|$)")
+        private val DETERMINISTIC_SINGBOX_ERROR_MARKERS = listOf(
+            "decode config",
+            "unknown field",
+            "unknown type",
+            "unsupported",
+            "initialize outbound",
+            "parse config",
+            "invalid uuid",
+            "invalid method",
+            "invalid key",
+            "invalid address",
+            "invalid port",
+            "invalid reality",
+            "no such file"
+        )
     }
 }

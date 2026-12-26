@@ -372,7 +372,8 @@ object SingBoxConfigBuilder {
                                 put("fingerprint", fp)
                             }
                         )
-                        if (security == "reality" && pbk.isNotBlank()) {
+                        if (security == "reality") {
+                            require(pbk.isNotBlank()) { "VLESS Reality: отсутствует public_key (pbk)" }
                             put(
                                 "reality",
                                 buildJsonObject {
@@ -424,9 +425,9 @@ object SingBoxConfigBuilder {
                     )
                 }
 
-                "xhttp" -> {
+                "xhttp", "splithttp" -> {
                     throw IllegalArgumentException(
-                        "Транспорт xhttp (Xray) не поддерживается sing-box. Выберите WS/Reality/SS или WireGuard."
+                        "Транспорт xhttp/splithttp (Xray) не поддерживается sing-box. Выберите WS/Reality/SS или WireGuard."
                     )
                 }
             }
@@ -470,6 +471,7 @@ object SingBoxConfigBuilder {
             port = hp.second
         }
 
+        require(method.isNotEmpty() && password.isNotEmpty()) { "Неверные данные авторизации Shadowsocks" }
         return buildJsonObject {
             put("type", "shadowsocks")
             put("tag", "proxy")
