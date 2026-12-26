@@ -184,10 +184,10 @@ jobs:
                 {
                   "tag": "remote-dns",
                   "type": "https",
-                  "server": "dns.adguard-dns.com",
+                  "server": "94.140.14.14",
                   "path": "/dns-query",
-                  "detour": "proxy",
-                  "domain_resolver": "local-dns"
+                  "tls": { "enabled": true, "server_name": "dns.adguard-dns.com" },
+                  "detour": "proxy"
                 },
                 {
                   "tag": "local-dns",
@@ -225,13 +225,14 @@ jobs:
               "default_domain_resolver": "local-dns",
               "rules": [
                 { "action": "sniff", "timeout": "150ms" },
-                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
-                { "port": [853], "outbound": "direct" },
+                { "port": [53], "action": "hijack-dns" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_cidr": ["::/0"], "action": "reject" },
+                { "ip_version": 4, "port": [853], "outbound": "direct" },
                 { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
                 { "network": "udp", "port": 443, "action": "reject" },
                 { "ip_is_private": true, "outbound": "direct" },
-                { "domain_suffix": [".kg"], "outbound": "direct" },
-                { "ip_cidr": ["::/0"], "action": "reject" }
+                { "domain_suffix": [".kg"], "outbound": "direct" }
               ],
               "final": "proxy"
             }
@@ -299,13 +300,14 @@ jobs:
               "default_domain_resolver": "local-dns",
               "rules": [
                 { "action": "sniff", "timeout": "150ms" },
-                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
-                { "port": [853], "outbound": "direct" },
+                { "port": [53], "action": "hijack-dns" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_cidr": ["::/0"], "action": "reject" },
+                { "ip_version": 4, "port": [853], "outbound": "direct" },
                 { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
                 { "network": "udp", "port": 443, "action": "reject" },
                 { "ip_is_private": true, "outbound": "direct" },
-                { "domain_suffix": [".kg"], "outbound": "direct" },
-                { "ip_cidr": ["::/0"], "action": "reject" }
+                { "domain_suffix": [".kg"], "outbound": "direct" }
               ],
               "final": "proxy"
             }
@@ -323,10 +325,10 @@ jobs:
                 {
                   "tag": "remote-dns",
                   "type": "tls",
-                  "server": "dns.adguard-dns.com",
+                  "server": "94.140.14.14",
                   "server_port": 853,
-                  "detour": "proxy",
-                  "domain_resolver": "local-dns"
+                  "tls": { "enabled": true, "server_name": "dns.adguard-dns.com" },
+                  "detour": "proxy"
                 },
                 {
                   "tag": "local-dns",
@@ -370,13 +372,14 @@ jobs:
               "default_domain_resolver": "local-dns",
               "rules": [
                 { "action": "sniff", "timeout": "150ms" },
-                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
-                { "port": [853], "outbound": "direct" },
+                { "port": [53], "action": "hijack-dns" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "ip_cidr": ["::/0"], "action": "reject" },
+                { "ip_version": 4, "port": [853], "outbound": "direct" },
                 { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
                 { "network": "udp", "port": 443, "action": "reject" },
                 { "ip_is_private": true, "outbound": "direct" },
-                { "domain_suffix": [".kg"], "outbound": "direct" },
-                { "ip_cidr": ["::/0"], "action": "reject" }
+                { "domain_suffix": [".kg"], "outbound": "direct" }
               ],
               "final": "proxy"
             }
@@ -500,7 +503,7 @@ jobs:
           fi
           MSG="$(printf 'BlueGuard VPN %s (%s)\nСборка Windows + Android готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$SHORT_SHA" "$NOTES" "$REL_URL")"
 
-          curl -fsSL -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+          curl -fsSL --connect-timeout 20 --max-time 60 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=${MSG}" \
             --data-urlencode "disable_web_page_preview=true" >/dev/null
@@ -512,7 +515,7 @@ jobs:
               SIZE_BYTES="$(stat -c%s "$NAME")"
               if [ "$SIZE_BYTES" -le 50331648 ]; then
                 echo "Sending $NAME ($SIZE_BYTES bytes) to Telegram..."
-                curl -sS --fail-with-body -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+                curl -sS --connect-timeout 20 --max-time 120 --fail-with-body -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                   --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
                   -F "document=@${NAME}" \
                   --form-string "caption=BlueGuard VPN ${TAG} — ${NAME}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('OK' if d.get('ok') else d, 'message_id=', d.get('result',{}).get('message_id'))"

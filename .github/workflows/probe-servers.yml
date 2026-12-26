@@ -92,9 +92,9 @@ jobs:
               remote_dns = {
                   "tag": "remote-dns",
                   "type": "https",
-                  "server": "dns.adguard-dns.com",
+                  "server": "94.140.14.14",
                   "path": "/dns-query",
-                  "domain_resolver": "local-dns",
+                  "tls": {"enabled": True, "server_name": "dns.adguard-dns.com"},
               }
               if dns_detour:
                   remote_dns["detour"] = dns_detour
@@ -114,13 +114,14 @@ jobs:
                       "default_domain_resolver": "local-dns",
                       "rules": [
                           {"action": "sniff", "timeout": "150ms"},
-                          {"protocol": "dns", "port": 53, "action": "hijack-dns"},
-                          {"port": [853], "outbound": "direct"},
+                          {"port": [53], "action": "hijack-dns"},
+                          {"protocol": "dns", "action": "hijack-dns"},
+                          {"ip_cidr": ["::/0"], "action": "reject"},
+                          {"ip_version": 4, "port": [853], "outbound": "direct"},
                           {"ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct"},
                           {"network": "udp", "port": 443, "action": "reject"},
                           {"ip_is_private": True, "outbound": "direct"},
                           {"domain_suffix": [".kg"], "outbound": "direct"},
-                          {"ip_cidr": ["::/0"], "action": "reject"},
                       ],
                       "final": "proxy",
                   },

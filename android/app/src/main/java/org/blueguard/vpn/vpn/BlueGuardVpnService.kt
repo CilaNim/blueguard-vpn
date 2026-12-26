@@ -39,8 +39,11 @@ import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.extractNativeError
 import java.io.File
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
@@ -86,6 +89,9 @@ class BlueGuardVpnService : VpnService() {
     private var tproxyRunning: Boolean = false
     @Volatile
     private var openVpnRunning: Boolean = false
+    @Volatile
+    private var autoDirectDnsForSession: Boolean = false
+    private val autoDnsFallbackPending = AtomicBoolean(false)
     @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile
@@ -140,6 +146,8 @@ class BlueGuardVpnService : VpnService() {
                 userDisconnectRequested = false
                 pausedForPayment = false
                 activeServerId = serverId
+                autoDirectDnsForSession = false
+                autoDnsFallbackPending.set(false)
                 persistActiveServerId(serverId)
                 PaymentApps.resetForegroundState()
                 promoteToForeground(
@@ -346,11 +354,11 @@ class BlueGuardVpnService : VpnService() {
 
             // 1. Build & write sing-box config JSON (fail fast on deterministic config errors)
             val bootstrapDnsIp = resolveBootstrapDnsIp()
-            val directDnsFallback = PaymentApps.isDirectDnsFallbackEnabled(this)
+            val directDnsFallback = PaymentApps.isDirectDnsFallbackEnabled(this) || autoDirectDnsForSession
             VpnDiagnostics.log(
                 this,
                 "START",
-                "node=${node.name} (${node.protocol.wireName} ${node.host}:${node.port}) bootstrapDns=$bootstrapDnsIp directDns=$directDnsFallback mtu=$TUN_MTU"
+                "node=${node.name} (${node.protocol.wireName} ${node.host}:${node.port}) bootstrapDns=$bootstrapDnsIp directDns=$directDnsFallback autoDirect=$autoDirectDnsForSession mtu=$TUN_MTU"
             )
             val singBoxConfigJson = try {
                 SingBoxConfigBuilder.buildSingBoxConfig(
@@ -601,15 +609,31 @@ class BlueGuardVpnService : VpnService() {
         var lastDiagAt = lastStatsAt
 
         // Real non-blocking end-to-end HTTP 204 health check via local SOCKS5 proxy
+        // + self-healing auto-switch to direct encrypted AdGuard DoH if proxy stalls DNS.
         if (node.protocol != ProtocolKind.OpenVpn) {
+            val usedDirectDns = PaymentApps.isDirectDnsFallbackEnabled(this) || autoDirectDnsForSession
             serviceScope.launch {
                 val probe = runSocksHealthCheck()
                 VpnDiagnostics.log(this@BlueGuardVpnService, "PROBE", probe.summary)
                 if (!probe.ok && !userDisconnectRequested && singBoxProcess?.isAlive == true) {
-                    updateNotification(
-                        title = "BlueGuard · ${node.countryName} (слабый отклик)",
-                        text = probe.summary.take(120)
-                    )
+                    if (!usedDirectDns && !autoDirectDnsForSession) {
+                        autoDirectDnsForSession = true
+                        autoDnsFallbackPending.set(true)
+                        VpnDiagnostics.log(
+                            this@BlueGuardVpnService,
+                            "AUTO_DNS",
+                            "Proxy probe failed — retrying once with direct encrypted AdGuard DoH (94.140.14.14)"
+                        )
+                        updateNotification(
+                            title = "BlueGuard · ${node.countryName}",
+                            text = "Переключение DNS на прямой защищённый DoH..."
+                        )
+                    } else {
+                        updateNotification(
+                            title = "BlueGuard · ${node.countryName} (слабый отклик)",
+                            text = probe.summary.take(120)
+                        )
+                    }
                 }
             }
         }
@@ -659,6 +683,10 @@ class BlueGuardVpnService : VpnService() {
             }
             if (pausedForPaymentPkg != null) {
                 continue
+            }
+
+            if (autoDnsFallbackPending.compareAndSet(true, false)) {
+                return MonitorOutcome.NETWORK_CHANGED
             }
 
             if (networkChangePending.compareAndSet(true, false)) {
@@ -978,30 +1006,73 @@ class BlueGuardVpnService : VpnService() {
     }
 
     private fun resolveBootstrapDnsIp(): String {
-        return try {
+        val candidates = linkedSetOf<String>()
+        try {
             val cm = getSystemService(ConnectivityManager::class.java)
-                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
-            val candidate = currentUnderlyingNetwork?.takeIf { net ->
-                physicalNetworkScore(cm.getNetworkCapabilities(net)) >= 0
-            } ?: pickBestPhysicalNetwork(cm, availablePhysicalNetworks)
-                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
-            val props = cm.getLinkProperties(candidate)
-                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
-            // Prefer public/global IPv4 DNS from the active physical network to avoid flaky/captive
-            // private router forwarders (e.g. 192.168.1.1); fall back to AdGuard DNS (94.140.14.14).
-            val ipv4Dns = props.dnsServers
-                .firstOrNull { addr ->
-                    addr is Inet4Address &&
+            val candidateNet = currentUnderlyingNetwork?.takeIf { net ->
+                physicalNetworkScore(cm?.getNetworkCapabilities(net)) >= 0
+            } ?: cm?.let { pickBestPhysicalNetwork(it, availablePhysicalNetworks) }
+            val props = candidateNet?.let { cm?.getLinkProperties(it) }
+            if (props != null) {
+                // Prefer global IPv4 DNS from active physical network first
+                props.dnsServers
+                    .filterIsInstance<Inet4Address>()
+                    .filter { addr ->
                         !addr.isLoopbackAddress &&
-                        !addr.isAnyLocalAddress &&
-                        !addr.isLinkLocalAddress &&
-                        !addr.isSiteLocalAddress &&
-                        addr.hostAddress?.startsWith("10.8.0.") != true
-                }
-                ?.hostAddress
-            if (!ipv4Dns.isNullOrBlank()) ipv4Dns else SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+                            !addr.isAnyLocalAddress &&
+                            !addr.isLinkLocalAddress &&
+                            !addr.isSiteLocalAddress &&
+                            addr.hostAddress?.startsWith("10.8.0.") != true
+                    }
+                    .mapNotNull { it.hostAddress }
+                    .forEach { candidates.add(it) }
+                // Include private router DNS as fallback candidate (for captive/office Wi-Fi)
+                props.dnsServers
+                    .filterIsInstance<Inet4Address>()
+                    .filter { addr ->
+                        addr.isSiteLocalAddress && addr.hostAddress?.startsWith("10.8.0.") != true
+                    }
+                    .mapNotNull { it.hostAddress }
+                    .forEach { candidates.add(it) }
+            }
         } catch (_: Throwable) {
-            SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+        }
+        candidates.add(SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP)
+        candidates.add(DNS_CLOUDFLARE_IP)
+        candidates.add("8.8.8.8")
+
+        for (ip in candidates) {
+            if (probeUdpDns(ip)) {
+                return ip
+            }
+        }
+        return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+    }
+
+    /**
+     * Sends a minimal RFC 1035 A-record query for www.google.com to verify the bootstrap DNS
+     * resolver actually responds (prevents picking a dead/blocked DNS IP).
+     */
+    private fun probeUdpDns(dnsIp: String): Boolean {
+        return try {
+            val query = byteArrayOf(
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x03, 'w'.code.toByte(), 'w'.code.toByte(), 'w'.code.toByte(),
+                0x06, 'g'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'g'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
+                0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+                0x00, 0x00, 0x01, 0x00, 0x01
+            )
+            DatagramSocket().use { sock ->
+                sock.soTimeout = 350
+                val dest = InetAddress.getByName(dnsIp)
+                sock.send(DatagramPacket(query, query.size, dest, 53))
+                val resp = ByteArray(256)
+                val pkt = DatagramPacket(resp, resp.size)
+                sock.receive(pkt)
+                pkt.length >= 12 && resp[0] == 0x12.toByte() && resp[1] == 0x34.toByte()
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 

@@ -144,18 +144,35 @@ object SingBoxConfigBuilder {
                                     put("timeout", "150ms")
                                 }
                             )
-                            // 2. Hijack plain DNS strictly on port 53 into sing-box remote-dns (avoids WebRTC/STUN UDP collisions)
+                            // 2. Hijack ALL plain DNS (port 53 unconditionally, regardless of sniff result)
+                            //    plus any sniffed DNS on non-standard ports into sing-box remote-dns.
                             add(
                                 buildJsonObject {
-                                    put("protocol", "dns")
-                                    put("port", 53)
+                                    put("port", buildJsonArray { add(JsonPrimitive(53)) })
                                     put("action", "hijack-dns")
                                 }
                             )
-                            // 3. Allow Android Private DNS (DoT/DoQ port 853) & AdGuard IPs directly
-                            //    (still encrypted TLS, fixes "No access to private DNS server" completely)
                             add(
                                 buildJsonObject {
+                                    put("protocol", "dns")
+                                    put("action", "hijack-dns")
+                                }
+                            )
+                            // 3. Reject IPv6 BEFORE port 853 direct rule so Android Private DNS immediately
+                            //    uses IPv4 (avoids ENETUNREACH -> "No access to private DNS server" on IPv4-only LTE).
+                            if (settings.blockIpv6) {
+                                add(
+                                    buildJsonObject {
+                                        put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
+                                        put("action", "reject")
+                                    }
+                                )
+                            }
+                            // 4. Allow Android Private DNS (IPv4 DoT/DoQ port 853) & AdGuard IPs directly
+                            //    (encrypted TLS, avoids proxy nodes that block port 853).
+                            add(
+                                buildJsonObject {
+                                    put("ip_version", 4)
                                     put("port", buildJsonArray { add(JsonPrimitive(853)) })
                                     put("outbound", "direct")
                                 }
@@ -172,7 +189,7 @@ object SingBoxConfigBuilder {
                                     put("outbound", "direct")
                                 }
                             )
-                            // 4. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
+                            // 5. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
                             add(
                                 buildJsonObject {
                                     put("network", "udp")
@@ -192,14 +209,6 @@ object SingBoxConfigBuilder {
                                     put("outbound", "direct")
                                 }
                             )
-                            if (settings.blockIpv6) {
-                                add(
-                                    buildJsonObject {
-                                        put("ip_cidr", buildJsonArray { add(JsonPrimitive("::/0")) })
-                                        put("action", "reject")
-                                    }
-                                )
-                            }
                         }
                     )
                     put("final", "proxy")
@@ -268,6 +277,34 @@ object SingBoxConfigBuilder {
             }
         }
 
+        // Map well-known DoH/DoT hostnames directly to their verified IP + TLS SNI
+        // so encrypted DNS works with ZERO UDP:53 bootstrap dependency (prevents DNS deadlocks).
+        val lowerServer = server.lowercase()
+        var tlsServerName: String? = null
+        if (dnsType == "https" || dnsType == "tls") {
+            when {
+                lowerServer == "dns.adguard-dns.com" || lowerServer == "unfiltered.adguard-dns.com" -> {
+                    tlsServerName = server
+                    server = DEFAULT_BOOTSTRAP_DNS_IP
+                }
+
+                lowerServer == "cloudflare-dns.com" || lowerServer == "one.one.one.one" -> {
+                    tlsServerName = server
+                    server = "1.1.1.1"
+                }
+
+                lowerServer == "dns.quad9.net" -> {
+                    tlsServerName = server
+                    server = "9.9.9.9"
+                }
+
+                lowerServer == "dns.google" -> {
+                    tlsServerName = server
+                    server = "8.8.8.8"
+                }
+            }
+        }
+
         val isIpLiteral = IPV4_LITERAL.matches(server) || server.contains(':')
         return buildJsonObject {
             put("tag", "remote-dns")
@@ -279,8 +316,17 @@ object SingBoxConfigBuilder {
             if (path != null) {
                 put("path", path)
             }
+            if (tlsServerName != null) {
+                put(
+                    "tls",
+                    buildJsonObject {
+                        put("enabled", true)
+                        put("server_name", tlsServerName)
+                    }
+                )
+            }
             // Route hijacked app DNS through the VPN server by default to prevent ISP DNS leaks & geo mismatches;
-            // allow direct encrypted DoH fallback when the user enables it for proxies that block DoH.
+            // allow direct encrypted DoH fallback when the user enables it or auto-healing triggers.
             if (!directDnsFallback) {
                 put("detour", "proxy")
             }
