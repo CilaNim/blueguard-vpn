@@ -9,4 +9,8 @@
     <string name="nav_dashboard">Главная</string>
     <string name="nav_countries">Серверы</string>
     <string name="nav_settings">Настройки</string>
+    <string name="vpn_tile_label">BlueGuard VPN</string>
+    <string name="vpn_tile_active">Защищено</string>
+    <string name="vpn_tile_inactive">Отключено</string>
+    <string name="vpn_tile_connecting">Подключение…</string>
 </resources>
