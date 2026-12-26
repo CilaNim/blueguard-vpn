@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 pub use crate::checker::NodeChecker;
 pub use crate::db::Database;
-pub use crate::fetcher::{import_user_config, NodeFetcher};
+pub use crate::fetcher::{default_bootstrap_nodes, import_user_config, NodeFetcher};
 pub use crate::metrics::{current_rss_mb, TrafficCounters};
 pub use crate::models::{
     AppSettings, CoreError, DnsProtocol, LogEntry, ProtocolKind, RefreshProgress, ServerNode,
@@ -35,6 +35,18 @@ impl BlueGuardEngine {
         let tunnel = Arc::new(TunnelManager::new(Arc::clone(&db)));
         let fetcher = Arc::new(NodeFetcher::new());
         let checker = Arc::new(NodeChecker::new());
+
+        if db.list_servers(None, None)?.is_empty() {
+            let seeds = default_bootstrap_nodes();
+            if !seeds.is_empty() {
+                db.upsert_servers(&seeds)?;
+                let _ = db.append_log(
+                    "INFO",
+                    "blueguard::engine",
+                    &format!("seeded {} EU/US bootstrap nodes", seeds.len()),
+                );
+            }
+        }
 
         let _ = db.append_log("INFO", "blueguard::engine", "engine initialized");
 
