@@ -29,12 +29,27 @@ pub struct BlueGuardEngine {
     checker: Arc<NodeChecker>,
 }
 
+const DEAD_LEGACY_BOOTSTRAP_HOSTS: &[&str] = &[
+    "104.16.63.239",
+    "47.254.144.142",
+    "198.100.154.175",
+];
+
 impl BlueGuardEngine {
     pub fn new(db_path: &Path) -> Result<Self, CoreError> {
         let db = Arc::new(Database::open(db_path)?);
         let tunnel = Arc::new(TunnelManager::new(Arc::clone(&db)));
         let fetcher = Arc::new(NodeFetcher::new());
         let checker = Arc::new(NodeChecker::new());
+
+        let pruned = db.prune_dead_bootstrap_servers(DEAD_LEGACY_BOOTSTRAP_HOSTS)?;
+        if pruned > 0 {
+            let _ = db.append_log(
+                "INFO",
+                "blueguard::engine",
+                &format!("pruned {pruned} dead legacy bootstrap node(s)"),
+            );
+        }
 
         if db.list_servers(None, None)?.is_empty() {
             let seeds = default_bootstrap_nodes();

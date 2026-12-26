@@ -22,9 +22,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.decodeFromString
 import org.blueguard.vpn.MainActivity
 import org.blueguard.vpn.R
@@ -35,17 +38,54 @@ import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.extractNativeError
 import java.io.File
+import java.net.Inet4Address
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 class BlueGuardVpnService : VpnService() {
 
+    private sealed interface StartResult {
+        data object Success : StartResult
+        data class TransientError(val message: String) : StartResult
+        data class FatalError(val message: String) : StartResult
+    }
+
+    private enum class MonitorOutcome {
+        STOPPED,
+        RESUMED_FROM_PAYMENT,
+        NETWORK_CHANGED,
+        PROCESS_DIED
+    }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val engineMutex = Mutex()
+    private val engineLock = Any()
+    private val processGeneration = AtomicLong(0L)
+    private val networkChangePending = AtomicBoolean(false)
+    private val statePrefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
+
+    @Volatile
     private var activeJob: Job? = null
+    @Volatile
     private var activeTunPfd: ParcelFileDescriptor? = null
+    @Volatile
     private var singBoxProcess: Process? = null
+    @Volatile
     private var tproxyRunning: Boolean = false
+    @Volatile
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var reconnectDebounceJob: Job? = null
+    @Volatile
+    private var currentUnderlyingNetwork: Network? = null
+    @Volatile
+    private var networkWasLost: Boolean = false
+    @Volatile
+    private var pausedForPayment: Boolean = false
     @Volatile
     private var userDisconnectRequested: Boolean = false
     @Volatile
@@ -55,6 +95,7 @@ class BlueGuardVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        activeServerId = loadPersistedActiveServerId()
         ensureNotificationChannel()
     }
 
@@ -62,9 +103,14 @@ class BlueGuardVpnService : VpnService() {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
                 userDisconnectRequested = true
+                pausedForPayment = false
                 activeServerId = null
-                activeJob?.cancel()
+                persistActiveServerId(null)
+                PaymentApps.resetForegroundState()
+                val previousJob = activeJob
+                previousJob?.cancel()
                 activeJob = serviceScope.launch {
+                    previousJob?.cancelAndJoin()
                     unregisterNetworkCallback()
                     stopAllEngines()
                     VpnRuntimeState.setDisconnected()
@@ -82,27 +128,37 @@ class BlueGuardVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
                 userDisconnectRequested = false
+                pausedForPayment = false
                 activeServerId = serverId
+                persistActiveServerId(serverId)
+                PaymentApps.resetForegroundState()
                 promoteToForeground(
                     title = getString(R.string.app_name),
                     text = getString(R.string.vpn_notification_connecting)
                 )
-                activeJob?.cancel()
+                val previousJob = activeJob
+                previousJob?.cancel()
                 activeJob = serviceScope.launch {
+                    previousJob?.cancelAndJoin()
                     runPersistentVpnLoop(serverId)
                 }
                 return START_STICKY
             }
 
             else -> {
-                val savedId = activeServerId
+                val savedId = activeServerId ?: loadPersistedActiveServerId()
                 if (!userDisconnectRequested && !savedId.isNullOrBlank()) {
+                    activeServerId = savedId
+                    pausedForPayment = false
+                    PaymentApps.resetForegroundState()
                     promoteToForeground(
                         title = getString(R.string.app_name),
                         text = getString(R.string.vpn_notification_connecting)
                     )
-                    activeJob?.cancel()
+                    val previousJob = activeJob
+                    previousJob?.cancel()
                     activeJob = serviceScope.launch {
+                        previousJob?.cancelAndJoin()
                         runPersistentVpnLoop(savedId)
                     }
                     return START_STICKY
@@ -115,9 +171,14 @@ class BlueGuardVpnService : VpnService() {
 
     override fun onRevoke() {
         userDisconnectRequested = true
+        pausedForPayment = false
         activeServerId = null
-        activeJob?.cancel()
-        serviceScope.launch {
+        persistActiveServerId(null)
+        PaymentApps.resetForegroundState()
+        val previousJob = activeJob
+        previousJob?.cancel()
+        activeJob = serviceScope.launch {
+            previousJob?.cancelAndJoin()
             unregisterNetworkCallback()
             stopAllEngines()
             VpnRuntimeState.setDisconnected()
@@ -147,10 +208,7 @@ class BlueGuardVpnService : VpnService() {
 
                 val node = loadServerNode(serverId)
                 if (node == null) {
-                    val msg = "Сервер не найден в локальной базе"
-                    VpnRuntimeState.setError(msg)
-                    updateNotification(getString(R.string.app_name), msg)
-                    delay(5000L)
+                    handleFatalStop("Сервер не найден в локальной базе")
                     return
                 }
 
@@ -162,40 +220,73 @@ class BlueGuardVpnService : VpnService() {
                     text = getString(R.string.vpn_notification_connecting)
                 )
 
-                val connected = startEngineAndTun(node, settings)
-                if (!connected) {
-                    val lastErr = VpnRuntimeState.state.value.errorMessage
-                    val msg = if (!lastErr.isNullOrBlank()) {
-                        lastErr
-                    } else {
-                        "Повтор подключения к ${node.countryName}..."
+                when (val result = startEngineAndTun(node, settings)) {
+                    is StartResult.FatalError -> {
+                        handleFatalStop(result.message)
+                        return
                     }
-                    VpnRuntimeState.setError(msg)
-                    updateNotification(
-                        title = "BlueGuard · ${node.countryName}",
-                        text = msg.take(120)
-                    )
-                    delay(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(8000L)
-                    continue
-                }
 
-                // Reset backoff once tunnel is up and forwarding packets
-                backoffMs = 1500L
-                registerNetworkCallback()
-                monitorActiveTunnel(node)
+                    is StartResult.TransientError -> {
+                        val msg = result.message.ifBlank {
+                            "Повтор подключения к ${node.countryName}..."
+                        }
+                        VpnRuntimeState.setError(msg)
+                        updateNotification(
+                            title = "BlueGuard · ${node.countryName}",
+                            text = msg.take(120)
+                        )
+                        delay(backoffMs)
+                        backoffMs = (backoffMs * 2).coerceAtMost(8000L)
+                        continue
+                    }
 
-                if (!userDisconnectRequested) {
-                    VpnRuntimeState.setReconnecting(node, "Связь прервана — переподключение...")
-                    updateNotification(
-                        title = "BlueGuard · ${node.countryName}",
-                        text = "Переподключение..."
-                    )
-                    stopAllEngines()
-                    delay(backoffMs)
+                    StartResult.Success -> {
+                        // Reset backoff once tunnel is up and forwarding packets
+                        backoffMs = 1500L
+                        networkChangePending.set(false)
+                        registerNetworkCallback()
+                        val outcome = monitorActiveTunnel(node)
+
+                        if (userDisconnectRequested || outcome == MonitorOutcome.STOPPED) {
+                            break
+                        }
+
+                        when (outcome) {
+                            MonitorOutcome.RESUMED_FROM_PAYMENT -> {
+                                // Engines were already stopped on payment pause — skip double stop & backoff
+                                delay(150L)
+                            }
+
+                            MonitorOutcome.NETWORK_CHANGED -> {
+                                VpnRuntimeState.setReconnecting(node, "Смена сети — переподключение...")
+                                updateNotification(
+                                    title = "BlueGuard · ${node.countryName}",
+                                    text = "Смена сети — переподключение..."
+                                )
+                                stopAllEngines()
+                                delay(250L)
+                            }
+
+                            MonitorOutcome.PROCESS_DIED -> {
+                                VpnRuntimeState.setReconnecting(node, "Связь прервана — переподключение...")
+                                updateNotification(
+                                    title = "BlueGuard · ${node.countryName}",
+                                    text = "Переподключение..."
+                                )
+                                stopAllEngines()
+                                delay(backoffMs)
+                                backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
+                            }
+
+                            MonitorOutcome.STOPPED -> break
+                        }
+                    }
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (iae: IllegalArgumentException) {
+                handleFatalStop(iae.message ?: "Неверная конфигурация сервера")
+                return
             } catch (t: Throwable) {
                 val errText = t.message ?: t.javaClass.simpleName
                 VpnRuntimeState.setReconnecting(activeNode, errText)
@@ -205,105 +296,138 @@ class BlueGuardVpnService : VpnService() {
                 )
                 stopAllEngines()
                 delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(10000L)
+                backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
             }
         }
     }
 
-    private suspend fun startEngineAndTun(node: ServerNode, settings: AppSettings): Boolean {
+    private suspend fun handleFatalStop(message: String) {
+        activeServerId = null
+        persistActiveServerId(null)
+        pausedForPayment = false
+        unregisterNetworkCallback()
         stopAllEngines()
+        VpnRuntimeState.setError(message)
+        updateNotification(getString(R.string.app_name), message.take(120))
+        stopForegroundCompat()
+        stopSelf()
+    }
 
-        if (node.protocol == ProtocolKind.OpenVpn) {
-            return startLegacyRustOpenVpn(node, settings)
-        }
+    private suspend fun startEngineAndTun(node: ServerNode, settings: AppSettings): StartResult =
+        engineMutex.withLock {
+            stopAllEnginesSync()
 
-        // 1. Write sing-box config JSON
-        val singBoxConfigJson = SingBoxConfigBuilder.buildSingBoxConfig(node, settings)
-        val singBoxConfigFile = File(filesDir, "singbox.json")
-        singBoxConfigFile.writeText(singBoxConfigJson, Charsets.UTF_8)
+            if (node.protocol == ProtocolKind.OpenVpn) {
+                val ok = startLegacyRustOpenVpn(node, settings)
+                return@withLock if (ok) {
+                    StartResult.Success
+                } else {
+                    StartResult.TransientError("Не удалось запустить OpenVPN-туннель")
+                }
+            }
 
-        // 2. Write hev-socks5-tunnel YAML config
-        val tproxyConfigFile = File(filesDir, "tproxy.yml")
-        tproxyConfigFile.writeText(
-            SingBoxConfigBuilder.buildTProxyYaml(TUN_MTU, settings.blockIpv6),
-            Charsets.UTF_8
-        )
+            // 1. Build & write sing-box config JSON (fail fast on deterministic config errors)
+            val bootstrapDnsIp = resolveBootstrapDnsIp()
+            val singBoxConfigJson = try {
+                SingBoxConfigBuilder.buildSingBoxConfig(node, settings, bootstrapDnsIp)
+            } catch (iae: IllegalArgumentException) {
+                val msg = iae.message ?: "Неверная конфигурация сервера"
+                return@withLock StartResult.FatalError(msg)
+            }
+            val singBoxConfigFile = File(filesDir, "singbox.json")
+            singBoxConfigFile.writeText(singBoxConfigJson, Charsets.UTF_8)
 
-        // 3. Locate executable libsingbox.so inside nativeLibraryDir (useLegacyPackaging = true)
-        val singBoxBin = File(applicationInfo.nativeLibraryDir, "libsingbox.so")
-        if (!singBoxBin.exists()) {
-            val msg = "Движок libsingbox.so не найден в сборке"
-            VpnRuntimeState.setError(msg)
-            updateNotification(getString(R.string.app_name), msg)
-            return false
-        }
-        if (!singBoxBin.canExecute()) {
-            singBoxBin.setExecutable(true, false)
-        }
+            // 2. Write hev-socks5-tunnel YAML config
+            val tproxyConfigFile = File(filesDir, "tproxy.yml")
+            tproxyConfigFile.writeText(
+                SingBoxConfigBuilder.buildTProxyYaml(TUN_MTU, settings.blockIpv6),
+                Charsets.UTF_8
+            )
 
-        val pb = ProcessBuilder(singBoxBin.absolutePath, "run", "-c", singBoxConfigFile.absolutePath)
-            .directory(filesDir)
-            .redirectErrorStream(true)
-        val proc = pb.start()
-        singBoxProcess = proc
+            // 3. Locate executable libsingbox.so inside nativeLibraryDir (useLegacyPackaging = true)
+            val singBoxBin = File(applicationInfo.nativeLibraryDir, "libsingbox.so")
+            if (!singBoxBin.exists()) {
+                return@withLock StartResult.FatalError("Движок libsingbox.so не найден в сборке")
+            }
+            if (!singBoxBin.canExecute()) {
+                singBoxBin.setExecutable(true, false)
+            }
 
-        // Drain stdout/stderr in background and retain the last error line for clear UI feedback
-        val lastOutput = java.util.concurrent.atomic.AtomicReference("")
-        serviceScope.launch {
-            try {
-                proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        if (line.isNotBlank()) {
-                            lastOutput.set(line.take(180))
-                        }
-                        if (line.contains("FATAL", ignoreCase = true)) {
-                            VpnRuntimeState.setError(line.take(160))
+            val gen = processGeneration.incrementAndGet()
+            val pb = ProcessBuilder(singBoxBin.absolutePath, "run", "-c", singBoxConfigFile.absolutePath)
+                .directory(filesDir)
+                .redirectErrorStream(true)
+            val proc = try {
+                pb.start()
+            } catch (t: Throwable) {
+                return@withLock StartResult.TransientError(
+                    "Не удалось запустить sing-box: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+            singBoxProcess = proc
+
+            // Drain stdout/stderr bound to this specific Process generation/instance
+            val lastOutput = AtomicReference("")
+            serviceScope.launch {
+                try {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            if (line.isNotBlank()) {
+                                lastOutput.set(line.take(180))
+                            }
+                            if (
+                                line.contains("FATAL", ignoreCase = true) &&
+                                !userDisconnectRequested &&
+                                processGeneration.get() == gen &&
+                                singBoxProcess === proc
+                            ) {
+                                VpnRuntimeState.setError(line.take(160))
+                            }
                         }
                     }
+                } catch (_: Throwable) {
                 }
-            } catch (_: Throwable) {
             }
-        }
 
-        // 4. Wait until local SOCKS5 proxy on 127.0.0.1:10808 is ready
-        val ready = waitForLocalPort(
-            SingBoxConfigBuilder.LOCAL_SOCKS_HOST,
-            SingBoxConfigBuilder.LOCAL_SOCKS_PORT,
-            proc,
-            timeoutMs = 5000L
-        )
-        if (!ready) {
-            val reason = lastOutput.get().takeIf { it.isNotBlank() }
-                ?: "sing-box не запустился на 127.0.0.1:10808"
-            VpnRuntimeState.setError(reason)
-            updateNotification(getString(R.string.app_name), reason)
-            stopAllEngines()
-            return false
-        }
+            // 4. Wait until local SOCKS5 proxy on 127.0.0.1:10808 is ready
+            val ready = waitForLocalPort(
+                SingBoxConfigBuilder.LOCAL_SOCKS_HOST,
+                SingBoxConfigBuilder.LOCAL_SOCKS_PORT,
+                proc,
+                timeoutMs = 5000L
+            )
+            if (!ready) {
+                val reason = lastOutput.get().takeIf { it.isNotBlank() }
+                    ?: "sing-box не запустился на 127.0.0.1:10808"
+                stopAllEnginesSync()
+                return@withLock StartResult.TransientError(reason)
+            }
 
-        // 5. Establish Android VPN TUN interface (excluding self package so libsingbox.so bypasses TUN)
-        val pfd = establishTunInterface(settings)
-        if (pfd == null) {
-            stopAllEngines()
-            return false
-        }
-        activeTunPfd = pfd
-        val tunFd = pfd.fd
+            // 5. Establish Android VPN TUN interface (excluding self package so libsingbox.so bypasses TUN)
+            val pfd = establishTunInterface(settings)
+            if (pfd == null) {
+                stopAllEnginesSync()
+                return@withLock StartResult.TransientError("Android не выдал интерфейс TUN")
+            }
+            activeTunPfd = pfd
+            val tunFd = pfd.fd
 
-        // 6. Start hev-socks5-tunnel (in-process lwIP) forwarding 100% of TUN packets -> SOCKS5 -> remote server
-        val started = try {
-            TProxyService.TProxyStartService(tproxyConfigFile.absolutePath, tunFd)
-        } catch (t: Throwable) {
-            VpnRuntimeState.setError("Ошибка запуска TUN-стека: ${t.message ?: t.javaClass.simpleName}")
-            false
+            // 6. Start hev-socks5-tunnel (in-process lwIP) forwarding 100% of TUN packets -> SOCKS5 -> remote server
+            val started = try {
+                TProxyService.TProxyStartService(tproxyConfigFile.absolutePath, tunFd)
+            } catch (t: Throwable) {
+                stopAllEnginesSync()
+                return@withLock StartResult.TransientError(
+                    "Ошибка запуска TUN-стека: ${t.message ?: t.javaClass.simpleName}"
+                )
+            }
+            if (!started) {
+                stopAllEnginesSync()
+                return@withLock StartResult.TransientError("Не удалось запустить TUN-стек")
+            }
+            tproxyRunning = true
+            StartResult.Success
         }
-        if (!started) {
-            stopAllEngines()
-            return false
-        }
-        tproxyRunning = true
-        return true
-    }
 
     private fun startLegacyRustOpenVpn(node: ServerNode, settings: AppSettings): Boolean {
         val pfd = establishTunInterface(settings) ?: return false
@@ -366,7 +490,7 @@ class BlueGuardVpnService : VpnService() {
         return pfd
     }
 
-    private suspend fun monitorActiveTunnel(node: ServerNode) {
+    private suspend fun monitorActiveTunnel(node: ServerNode): MonitorOutcome {
         val startedAt = SystemClock.elapsedRealtime()
         var lastTx = 0L
         var lastRx = 0L
@@ -396,6 +520,9 @@ class BlueGuardVpnService : VpnService() {
                 if (fgPkg != packageName && PaymentApps.isPaymentOrBonusApp(fgPkg)) {
                     if (pausedForPaymentPkg != fgPkg) {
                         pausedForPaymentPkg = fgPkg
+                        pausedForPayment = true
+                        networkChangePending.set(false)
+                        reconnectDebounceJob?.cancel()
                         val appName = PaymentApps.getAppLabel(fgPkg) ?: fgPkg.substringAfterLast('.')
                         stopAllEngines()
                         VpnRuntimeState.setReconnecting(node, "Пауза: $appName")
@@ -408,15 +535,20 @@ class BlueGuardVpnService : VpnService() {
                 } else if (pausedForPaymentPkg != null) {
                     // User left the payment app (including home screen or BlueGuard) — resume VPN cleanly
                     pausedForPaymentPkg = null
+                    pausedForPayment = false
                     updateNotification(
                         title = "BlueGuard · ${node.countryName}",
                         text = "Возобновление VPN..."
                     )
-                    break
+                    return MonitorOutcome.RESUMED_FROM_PAYMENT
                 }
             }
             if (pausedForPaymentPkg != null) {
                 continue
+            }
+
+            if (networkChangePending.compareAndSet(true, false)) {
+                return MonitorOutcome.NETWORK_CHANGED
             }
 
             val procAlive = if (node.protocol == ProtocolKind.OpenVpn) {
@@ -425,7 +557,7 @@ class BlueGuardVpnService : VpnService() {
                 singBoxProcess?.isAlive == true && tproxyRunning && TProxyService.TProxyIsRunning()
             }
             if (!procAlive) {
-                break
+                return MonitorOutcome.PROCESS_DIED
             }
 
             val now = SystemClock.elapsedRealtime()
@@ -466,6 +598,7 @@ class BlueGuardVpnService : VpnService() {
                 text = "Защищено · ↑ ${formatSpeed(txBps)}  ↓ ${formatSpeed(rxBps)}"
             )
         }
+        return MonitorOutcome.STOPPED
     }
 
     private suspend fun waitForLocalPort(
@@ -476,13 +609,13 @@ class BlueGuardVpnService : VpnService() {
     ): Boolean {
         val deadline = SystemClock.elapsedRealtime() + timeoutMs
         while (SystemClock.elapsedRealtime() < deadline && !userDisconnectRequested) {
-            if (!proc.isAlive) {
+            if (!proc.isAlive || singBoxProcess !== proc) {
                 return false
             }
             try {
                 Socket().use { sock ->
                     sock.connect(InetSocketAddress(host, port), 250)
-                    return true
+                    return proc.isAlive && singBoxProcess === proc
                 }
             } catch (_: Throwable) {
                 delay(150L)
@@ -491,28 +624,48 @@ class BlueGuardVpnService : VpnService() {
         return false
     }
 
-    private fun stopAllEngines() {
+    private suspend fun stopAllEngines() = engineMutex.withLock {
         stopAllEnginesSync()
     }
 
     private fun stopAllEnginesSync() {
-        if (tproxyRunning) {
+        synchronized(engineLock) {
+            processGeneration.incrementAndGet()
+            // CRITICAL: stop hev-socks5-tunnel BEFORE closing the TUN file descriptor
+            // so native lwIP stops polling the fd cleanly (matches hev-jni.c contract).
+            if (tproxyRunning) {
+                try {
+                    TProxyService.TProxyStopService()
+                } catch (_: Throwable) {
+                }
+                tproxyRunning = false
+            }
+            val proc = singBoxProcess
+            if (proc != null) {
+                try {
+                    proc.destroy()
+                    val exited = proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
+                    if (!exited) {
+                        proc.destroyForcibly()
+                        proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
+                    }
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    try {
+                        proc.destroyForcibly()
+                    } catch (_: Throwable) {
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    singBoxProcess = null
+                }
+            }
             try {
-                TProxyService.TProxyStopService()
+                NativeBridge.stopTunnel()
             } catch (_: Throwable) {
             }
-            tproxyRunning = false
+            closeActivePfd()
         }
-        try {
-            singBoxProcess?.destroy()
-            singBoxProcess = null
-        } catch (_: Throwable) {
-        }
-        try {
-            NativeBridge.stopTunnel()
-        } catch (_: Throwable) {
-        }
-        closeActivePfd()
     }
 
     private fun loadServerNode(serverId: String): ServerNode? {
@@ -579,21 +732,142 @@ class BlueGuardVpnService : VpnService() {
         }
     }
 
+    private fun persistActiveServerId(serverId: String?) {
+        try {
+            val editor = statePrefs.edit()
+            if (serverId.isNullOrBlank()) {
+                editor.remove(KEY_ACTIVE_SERVER_ID)
+            } else {
+                editor.putString(KEY_ACTIVE_SERVER_ID, serverId)
+            }
+            editor.apply()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun loadPersistedActiveServerId(): String? {
+        return try {
+            statePrefs.getString(KEY_ACTIVE_SERVER_ID, null)?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun findActivePhysicalNetwork(cm: ConnectivityManager): Network? {
+        return try {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (
+                    caps != null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                ) {
+                    return active
+                }
+            }
+            @Suppress("DEPRECATION")
+            cm.allNetworks.firstOrNull { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveBootstrapDnsIp(): String {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+            val candidate = currentUnderlyingNetwork?.takeIf { net ->
+                val caps = cm.getNetworkCapabilities(net)
+                caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            } ?: findActivePhysicalNetwork(cm)
+                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+            val props = cm.getLinkProperties(candidate)
+                ?: return SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+            val ipv4Dns = props.dnsServers
+                .firstOrNull { addr ->
+                    addr is Inet4Address &&
+                        !addr.isLoopbackAddress &&
+                        !addr.isAnyLocalAddress &&
+                        !addr.isLinkLocalAddress &&
+                        addr.hostAddress?.startsWith("10.8.0.") != true
+                }
+                ?.hostAddress
+            if (!ipv4Dns.isNullOrBlank()) ipv4Dns else SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+        } catch (_: Throwable) {
+            SingBoxConfigBuilder.DEFAULT_BOOTSTRAP_DNS_IP
+        }
+    }
+
     private fun registerNetworkCallback() {
         if (networkCallback != null) return
         val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        currentUnderlyingNetwork = findActivePhysicalNetwork(cm)
+        networkWasLost = false
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (!userDisconnectRequested && activeServerId != null) {
-                    val node = activeNode
-                    if (node != null && singBoxProcess?.isAlive != true) {
+                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
+                val previous = currentUnderlyingNetwork
+                val wasLost = networkWasLost
+                if (previous == null && !wasLost) {
+                    currentUnderlyingNetwork = network
+                    return
+                }
+                if (previous == network && !wasLost) return
+
+                reconnectDebounceJob?.cancel()
+                reconnectDebounceJob = serviceScope.launch {
+                    delay(NETWORK_DEBOUNCE_MS)
+                    if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+                    val node = activeNode ?: return@launch
+                    networkWasLost = false
+                    currentUnderlyingNetwork = network
+                    networkChangePending.set(true)
+                    updateNotification(
+                        title = "BlueGuard · ${node.countryName}",
+                        text = if (wasLost) {
+                            "Сеть восстановлена — переподключение..."
+                        } else {
+                            "Смена сети — переподключение..."
+                        }
+                    )
+                }
+            }
+
+            override fun onLost(network: Network) {
+                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
+                if (currentUnderlyingNetwork != network) return
+
+                reconnectDebounceJob?.cancel()
+                reconnectDebounceJob = serviceScope.launch {
+                    delay(NETWORK_LOST_DEBOUNCE_MS)
+                    if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+                    val node = activeNode ?: return@launch
+                    val replacement = findActivePhysicalNetwork(cm)
+                    if (replacement != null && replacement != network) {
+                        networkWasLost = false
+                        currentUnderlyingNetwork = replacement
+                        networkChangePending.set(true)
                         updateNotification(
                             title = "BlueGuard · ${node.countryName}",
-                            text = "Сеть восстановлена — переподключение..."
+                            text = "Смена сети — переподключение..."
+                        )
+                    } else if (replacement == null) {
+                        currentUnderlyingNetwork = null
+                        networkWasLost = true
+                        VpnRuntimeState.setReconnecting(node, "Ожидание сети...")
+                        updateNotification(
+                            title = "BlueGuard · ${node.countryName}",
+                            text = "Ожидание сети..."
                         )
                     }
                 }
@@ -607,6 +881,11 @@ class BlueGuardVpnService : VpnService() {
     }
 
     private fun unregisterNetworkCallback() {
+        reconnectDebounceJob?.cancel()
+        reconnectDebounceJob = null
+        currentUnderlyingNetwork = null
+        networkWasLost = false
+        networkChangePending.set(false)
         val cb = networkCallback ?: return
         networkCallback = null
         try {
@@ -725,6 +1004,8 @@ class BlueGuardVpnService : VpnService() {
         const val ACTION_DISCONNECT = "org.blueguard.vpn.action.DISCONNECT"
         const val EXTRA_SERVER_ID = "server_id"
 
+        private const val PREFS_NAME = "blueguard_vpn_state"
+        private const val KEY_ACTIVE_SERVER_ID = "active_server_id"
         private const val CHANNEL_ID = "blueguard_vpn_status"
         private const val NOTIFICATION_ID = 1001
         private const val REQ_OPEN_APP = 10
@@ -738,6 +1019,9 @@ class BlueGuardVpnService : VpnService() {
         private const val NOTIFICATION_BLUE = 0xFF0F52BA.toInt()
         private const val STATS_POLL_INTERVAL_MS = 2000L
         private const val FG_POLL_INTERVAL_MS = 500L
+        private const val PROCESS_STOP_WAIT_MS = 500L
+        private const val NETWORK_DEBOUNCE_MS = 1200L
+        private const val NETWORK_LOST_DEBOUNCE_MS = 1500L
         private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 }

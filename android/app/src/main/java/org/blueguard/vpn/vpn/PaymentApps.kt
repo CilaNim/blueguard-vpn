@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 
@@ -118,8 +119,23 @@ object PaymentApps {
         "com.google.android.permissioncontroller"
     )
 
+    private val stateLock = Any()
+
     @Volatile
     private var cachedPaymentLabels: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var lastForegroundPkg: String? = null
+
+    @Volatile
+    private var lastEventTs: Long = 0L
+
+    fun resetForegroundState() {
+        synchronized(stateLock) {
+            lastForegroundPkg = null
+            lastEventTs = 0L
+        }
+    }
 
     fun isPaymentOrBonusApp(packageName: String): Boolean {
         val pkg = packageName.trim().lowercase()
@@ -215,51 +231,94 @@ object PaymentApps {
 
     /**
      * Queries the current foreground app package via UsageStatsManager using:
-     * 1) UsageEvents over the last 60s (fast reaction on app switch),
-     * 2) UsageStats fallback over the last 5m (stays accurate while user remains inside a bank app
-     *    and works on Xiaomi HyperOS, Samsung OneUI, Oppo ColorOS, and Vivo).
+     * 1) Screen-off check via PowerManager.isInteractive (avoids waking/polling when locked),
+     * 2) Stateful UsageEvents transitions (ACTIVITY_RESUMED / ACTIVITY_PAUSED) so long-running
+     *    apps like YouTube, Instagram, Telegram, Chrome, Gemini, Antigravity, and WhatsApp never
+     *    trigger stale fallbacks,
+     * 3) Strict INTERVAL_DAILY fallback (lastTimeUsed >= end - 300_000L) only when no UsageEvents
+     *    history has been seen yet.
      */
     fun getForegroundPackage(context: Context): String? {
         if (!hasUsageStatsPermission(context)) return null
         return try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) return null
+
             val usm = context.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
                 ?: return null
             val end = System.currentTimeMillis()
 
-            // Primary: recent ACTIVITY_RESUMED / MOVE_TO_FOREGROUND events (60s window)
-            val events = usm.queryEvents(end - 60_000L, end)
-            val event = UsageEvents.Event()
-            var latestPkg: String? = null
-            var latestTs = 0L
-            if (events != null) {
-                while (events.hasNextEvent()) {
-                    events.getNextEvent(event)
-                    val pkg = event.packageName
-                    if (pkg.isNullOrBlank() || pkg in IGNORED_PACKAGES) continue
-                    val isForeground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        event.eventType == UsageEvents.Event.ACTIVITY_RESUMED
-                    } else {
-                        @Suppress("DEPRECATION")
-                        event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
-                    }
-                    if (isForeground && event.timeStamp >= latestTs) {
-                        latestTs = event.timeStamp
-                        latestPkg = pkg
+            synchronized(stateLock) {
+                val hadHistory = lastEventTs > 0L
+                val reuseWindow = hadHistory && lastEventTs <= end && end - lastEventTs < 600_000L
+                val start = if (reuseWindow) lastEventTs else end - 60_000L
+                val baselineTs = if (reuseWindow) lastEventTs else 0L
+
+                val events = usm.queryEvents(start, end)
+                val event = UsageEvents.Event()
+                var maxTsSeen = if (reuseWindow) lastEventTs else 0L
+                if (events != null) {
+                    while (events.hasNextEvent()) {
+                        events.getNextEvent(event)
+                        val pkg = event.packageName
+                        if (pkg.isNullOrBlank() || pkg in IGNORED_PACKAGES) continue
+                        val ts = event.timeStamp
+                        if (baselineTs > 0L && ts <= baselineTs) continue
+
+                        val isForeground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            event.eventType == UsageEvents.Event.ACTIVITY_RESUMED
+                        } else {
+                            @Suppress("DEPRECATION")
+                            event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
+                        }
+                        val isBackground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            event.eventType == UsageEvents.Event.ACTIVITY_PAUSED
+                        } else {
+                            @Suppress("DEPRECATION")
+                            event.eventType == UsageEvents.Event.MOVE_TO_BACKGROUND
+                        }
+
+                        if (isForeground) {
+                            lastForegroundPkg = pkg
+                            if (ts > maxTsSeen) maxTsSeen = ts
+                        } else if (isBackground) {
+                            if (lastForegroundPkg == pkg) {
+                                lastForegroundPkg = null
+                            }
+                            if (ts > maxTsSeen) maxTsSeen = ts
+                        }
                     }
                 }
-            }
-            if (latestPkg != null) return latestPkg
+                if (maxTsSeen > 0L) {
+                    lastEventTs = maxTsSeen
+                } else if (!reuseWindow) {
+                    lastEventTs = 0L
+                }
 
-            // Fallback: most recently used app in the last 5 minutes
-            val stats = usm.queryUsageStats(
-                UsageStatsManager.INTERVAL_DAILY,
-                end - 300_000L,
-                end
-            )
-            stats
-                ?.filter { !it.packageName.isNullOrBlank() && it.packageName !in IGNORED_PACKAGES && it.lastTimeUsed > 0L }
-                ?.maxByOrNull { it.lastTimeUsed }
-                ?.packageName
+                if (lastForegroundPkg != null) return lastForegroundPkg
+                if (lastEventTs > 0L) return null
+
+                // Strict fallback only when UsageEvents yielded no history yet:
+                // require lastTimeUsed strictly inside the last 5 minutes (not earlier that day).
+                val windowStart = end - 300_000L
+                val stats = usm.queryUsageStats(
+                    UsageStatsManager.INTERVAL_DAILY,
+                    windowStart,
+                    end
+                )
+                val recentPkg = stats
+                    ?.filter {
+                        !it.packageName.isNullOrBlank() &&
+                            it.packageName !in IGNORED_PACKAGES &&
+                            it.lastTimeUsed >= windowStart
+                    }
+                    ?.maxByOrNull { it.lastTimeUsed }
+                    ?.packageName
+                if (recentPkg != null) {
+                    lastForegroundPkg = recentPkg
+                }
+                recentPkg
+            }
         } catch (_: Throwable) {
             null
         }

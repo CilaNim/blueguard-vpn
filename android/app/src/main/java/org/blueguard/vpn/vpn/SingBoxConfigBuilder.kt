@@ -9,12 +9,14 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.blueguard.vpn.core.AppSettings
+import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.ServerNode
 
 object SingBoxConfigBuilder {
     const val LOCAL_SOCKS_HOST = "127.0.0.1"
     const val LOCAL_SOCKS_PORT = 10808
+    const val DEFAULT_BOOTSTRAP_DNS_IP = "94.140.14.14"
     private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
 
     fun buildTProxyYaml(mtu: Int, blockIpv6: Boolean): String {
@@ -32,16 +34,22 @@ object SingBoxConfigBuilder {
         sb.appendLine("  address: $LOCAL_SOCKS_HOST")
         sb.appendLine("  udp: 'udp'")
         sb.appendLine("misc:")
-        sb.appendLine("  task-stack-size: 131072")
-        sb.appendLine("  tcp-buffer-size: 262144")
-        sb.appendLine("  max-session-count: 0")
+        sb.appendLine("  task-stack-size: 86016")
+        sb.appendLine("  tcp-buffer-size: 65536")
+        sb.appendLine("  max-session-count: 512")
         sb.appendLine("  connect-timeout: 10000")
-        sb.appendLine("  read-write-timeout: 180000")
+        sb.appendLine("  tcp-read-write-timeout: 300000")
+        sb.appendLine("  udp-read-write-timeout: 60000")
+        sb.appendLine("  udp-new-timeout: 10000")
         sb.appendLine("  log-level: error")
         return sb.toString()
     }
 
-    fun buildSingBoxConfig(node: ServerNode, settings: AppSettings): String {
+    fun buildSingBoxConfig(
+        node: ServerNode,
+        settings: AppSettings,
+        bootstrapDnsIp: String = DEFAULT_BOOTSTRAP_DNS_IP
+    ): String {
         val isWireGuard = node.protocol == ProtocolKind.WireGuard
         val outboundOrEndpoint = when (node.protocol) {
             ProtocolKind.Vless -> buildVlessOutbound(node)
@@ -52,13 +60,10 @@ object SingBoxConfigBuilder {
             )
         }
 
-        val dnsUrl = settings.dnsPrimary.trim().ifEmpty { "https://dns.adguard-dns.com/dns-query" }
-        val dnsHost = try {
-            Uri.parse(dnsUrl).host ?: "dns.adguard-dns.com"
-        } catch (_: Throwable) {
-            "dns.adguard-dns.com"
-        }
-        val useDoh = dnsUrl.startsWith("https://", ignoreCase = true)
+        val localDnsServer = bootstrapDnsIp.trim()
+            .takeIf { IPV4_LITERAL.matches(it) }
+            ?: DEFAULT_BOOTSTRAP_DNS_IP
+        val remoteDnsObject = buildRemoteDnsServer(settings)
 
         val root = buildJsonObject {
             put(
@@ -74,27 +79,13 @@ object SingBoxConfigBuilder {
                     put(
                         "servers",
                         buildJsonArray {
-                            add(
-                                buildJsonObject {
-                                    put("tag", "remote-dns")
-                                    if (useDoh) {
-                                        put("type", "https")
-                                        put("server", dnsHost)
-                                        put("path", "/dns-query")
-                                    } else {
-                                        put("type", "udp")
-                                        put("server", dnsHost.ifEmpty { "94.140.14.14" })
-                                    }
-                                    if (!IPV4_LITERAL.matches(dnsHost)) {
-                                        put("domain_resolver", "local-dns")
-                                    }
-                                }
-                            )
+                            add(remoteDnsObject)
+                            // Explicit IP-based bootstrap DNS (NEVER type: "local", broken on standalone Android libsingbox.so)
                             add(
                                 buildJsonObject {
                                     put("tag", "local-dns")
                                     put("type", "udp")
-                                    put("server", "94.140.14.14")
+                                    put("server", localDnsServer)
                                 }
                             )
                         }
@@ -145,16 +136,18 @@ object SingBoxConfigBuilder {
                     put(
                         "rules",
                         buildJsonArray {
-                            // 1. Sniff TLS SNI / HTTP Host / DNS / QUIC for accurate routing
+                            // 1. Sniff TLS SNI / HTTP Host / DNS / QUIC with bounded latency for Telegram MTProto & WhatsApp (5222)
                             add(
                                 buildJsonObject {
                                     put("action", "sniff")
+                                    put("timeout", "150ms")
                                 }
                             )
-                            // 2. Hijack plain DNS (port 53) into sing-box AdGuard DoH cache
+                            // 2. Hijack plain DNS strictly on port 53 into sing-box remote-dns (avoids WebRTC/STUN UDP collisions)
                             add(
                                 buildJsonObject {
                                     put("protocol", "dns")
+                                    put("port", 53)
                                     put("action", "hijack-dns")
                                 }
                             )
@@ -215,6 +208,104 @@ object SingBoxConfigBuilder {
         return root.toString()
     }
 
+    private fun buildRemoteDnsServer(settings: AppSettings): JsonObject {
+        val raw = settings.dnsPrimary.trim().ifEmpty { "https://dns.adguard-dns.com/dns-query" }
+        val lower = raw.lowercase()
+
+        var dnsType = "udp"
+        var server = "dns.adguard-dns.com"
+        var serverPort: Int? = null
+        var path: String? = null
+
+        when {
+            lower.startsWith("https://") -> {
+                dnsType = "https"
+                val uri = try {
+                    Uri.parse(raw)
+                } catch (_: Throwable) {
+                    null
+                }
+                server = uri?.host?.trim()?.removePrefix("[")?.removeSuffix("]")
+                    ?.takeIf { it.isNotEmpty() } ?: "dns.adguard-dns.com"
+                val port = uri?.port ?: -1
+                if (port in 1..65535 && port != 443) {
+                    serverPort = port
+                }
+                path = uri?.encodedPath?.takeIf { it.isNotBlank() && it != "/" } ?: "/dns-query"
+            }
+
+            lower.startsWith("tls://") -> {
+                dnsType = "tls"
+                val uri = try {
+                    Uri.parse(raw)
+                } catch (_: Throwable) {
+                    null
+                }
+                server = uri?.host?.trim()?.removePrefix("[")?.removeSuffix("]")
+                    ?.takeIf { it.isNotEmpty() } ?: "1.1.1.1"
+                val port = uri?.port ?: -1
+                serverPort = if (port in 1..65535) port else 853
+            }
+
+            else -> {
+                val parsed = parseHostOptionalPort(raw)
+                server = parsed.first.ifEmpty { DEFAULT_BOOTSTRAP_DNS_IP }
+                val port = parsed.second
+                val isDoT = settings.dnsProtocol == DnsProtocol.DoT || port == 853
+                if (isDoT) {
+                    dnsType = "tls"
+                    serverPort = if (port != null && port in 1..65535) port else 853
+                } else {
+                    dnsType = "udp"
+                    if (port != null && port in 1..65535 && port != 53) {
+                        serverPort = port
+                    }
+                }
+            }
+        }
+
+        val isIpLiteral = IPV4_LITERAL.matches(server) || server.contains(':')
+        return buildJsonObject {
+            put("tag", "remote-dns")
+            put("type", dnsType)
+            put("server", server)
+            if (serverPort != null) {
+                put("server_port", serverPort)
+            }
+            if (path != null) {
+                put("path", path)
+            }
+            // Route hijacked app DNS through the VPN server to prevent ISP DNS leaks & CDN/geo mismatches
+            put("detour", "proxy")
+            if (!isIpLiteral) {
+                put("domain_resolver", "local-dns")
+            }
+        }
+    }
+
+    private fun parseHostOptionalPort(input: String): Pair<String, Int?> {
+        val trimmed = input.trim().substringBefore('/').substringBefore('?')
+        if (trimmed.startsWith("[")) {
+            val closeBracket = trimmed.indexOf(']')
+            if (closeBracket > 1) {
+                val host = trimmed.substring(1, closeBracket)
+                val rest = trimmed.substring(closeBracket + 1)
+                val port = if (rest.startsWith(":")) rest.substring(1).toIntOrNull() else null
+                return host to port
+            }
+        }
+        val colonCount = trimmed.count { it == ':' }
+        if (colonCount == 1) {
+            val idx = trimmed.indexOf(':')
+            val host = trimmed.substring(0, idx).trim()
+            val port = trimmed.substring(idx + 1).trim().toIntOrNull()
+            if (host.isNotEmpty() && port != null && port in 1..65535) {
+                return host to port
+            }
+        }
+        return trimmed to null
+    }
+
     private fun buildVlessOutbound(node: ServerNode): JsonObject {
         val raw = node.rawConfig.trim()
         val uri = Uri.parse(raw)
@@ -224,6 +315,7 @@ object SingBoxConfigBuilder {
         val server = uri.host?.trim()?.removePrefix("[")?.removeSuffix("]")
             ?.takeIf { it.isNotEmpty() } ?: node.host
         val port = if (uri.port > 0) uri.port else node.port
+        require(port in 1..65535) { "Неверный порт VLESS: $port" }
 
         val params = mutableMapOf<String, String>()
         for (name in uri.queryParameterNames) {
@@ -255,8 +347,8 @@ object SingBoxConfigBuilder {
             put("server_port", port)
             put("uuid", uuid)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "10s")
-            put("tcp_keep_alive_interval", "5s")
+            put("tcp_keep_alive", "60s")
+            put("tcp_keep_alive_interval", "30s")
             put("udp_fragment", true)
             if (flow.isNotBlank()) {
                 put("flow", flow)
@@ -386,8 +478,8 @@ object SingBoxConfigBuilder {
             put("method", method)
             put("password", password)
             put("connect_timeout", "10s")
-            put("tcp_keep_alive", "10s")
-            put("tcp_keep_alive_interval", "5s")
+            put("tcp_keep_alive", "60s")
+            put("tcp_keep_alive_interval", "30s")
             put("udp_fragment", true)
         }
     }
@@ -400,6 +492,7 @@ object SingBoxConfigBuilder {
         var address = "10.0.0.2/32"
         var endpoint = "${node.host}:${node.port}"
         var mtu = 1280
+        var keepAlive = 0
 
         for (rawLine in node.rawConfig.lines()) {
             val line = rawLine.substringBefore('#').substringBefore(';').trim()
@@ -423,8 +516,11 @@ object SingBoxConfigBuilder {
                 "peer" to "publickey" -> pubKey = v
                 "peer" to "presharedkey" -> psk = v
                 "peer" to "endpoint" -> endpoint = v
+                "peer" to "persistentkeepalive" -> keepAlive = v.toIntOrNull()?.coerceAtLeast(0) ?: keepAlive
             }
         }
+        require(privKey.isNotBlank()) { "WireGuard PrivateKey отсутствует в конфиге сервера" }
+        require(pubKey.isNotBlank()) { "WireGuard PublicKey отсутствует в конфиге сервера" }
         val hp = splitHostPort(endpoint)
         return buildJsonObject {
             put("type", "wireguard")
@@ -441,6 +537,7 @@ object SingBoxConfigBuilder {
                             put("port", hp.second)
                             put("public_key", pubKey)
                             if (psk.isNotBlank()) put("pre_shared_key", psk)
+                            if (keepAlive > 0) put("persistent_keepalive_interval", keepAlive)
                             put("allowed_ips", buildJsonArray { add(JsonPrimitive("0.0.0.0/0")) })
                         }
                     )
@@ -455,13 +552,15 @@ object SingBoxConfigBuilder {
             val endBracket = trimmed.indexOf("]:")
             require(endBracket > 0) { "Неверный IPv6 endpoint: $trimmed" }
             val host = trimmed.substring(1, endBracket)
-            val port = trimmed.substring(endBracket + 2).toInt()
+            val port = trimmed.substring(endBracket + 2).toIntOrNull()
+            require(port != null && port in 1..65535) { "Неверный порт IPv6 endpoint: $trimmed" }
             host to port
         } else {
             val colon = trimmed.lastIndexOf(':')
             require(colon > 0) { "Неверный endpoint: $trimmed" }
             val host = trimmed.substring(0, colon)
-            val port = trimmed.substring(colon + 1).toInt()
+            val port = trimmed.substring(colon + 1).toIntOrNull()
+            require(port != null && port in 1..65535) { "Неверный порт endpoint: $trimmed" }
             host to port
         }
     }

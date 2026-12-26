@@ -60,10 +60,14 @@ object VpnRuntimeState {
     }
 
     fun setError(message: String) {
-        _state.value = VpnLiveState(
-            status = TunnelStatus.Error(message),
-            errorMessage = message
-        )
+        _state.update {
+            it.copy(
+                status = TunnelStatus.Error(message),
+                errorMessage = message,
+                txBps = 0L,
+                rxBps = 0L
+            )
+        }
     }
 
     fun setDisconnected() {

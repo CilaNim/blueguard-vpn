@@ -75,10 +75,19 @@ class VpnViewModel : ViewModel() {
                     )
                     current.copy(
                         snapshot = merged,
-                        errorMessage = if (live.status is TunnelStatus.Error) {
-                            live.errorMessage
-                        } else {
-                            current.errorMessage
+                        errorMessage = when (live.status) {
+                            is TunnelStatus.Error,
+                            TunnelStatus.Reconnecting -> live.errorMessage
+                            TunnelStatus.Connected -> if (
+                                current.snapshot.status is TunnelStatus.Error ||
+                                current.snapshot.status is TunnelStatus.Reconnecting ||
+                                current.snapshot.status is TunnelStatus.Connecting
+                            ) {
+                                null
+                            } else {
+                                current.errorMessage
+                            }
+                            else -> current.errorMessage
                         }
                     )
                 }
@@ -178,7 +187,8 @@ class VpnViewModel : ViewModel() {
                     val live = VpnRuntimeState.state.value
                     val liveActive = live.status is TunnelStatus.Connected ||
                         live.status is TunnelStatus.Connecting ||
-                        live.status is TunnelStatus.Reconnecting
+                        live.status is TunnelStatus.Reconnecting ||
+                        live.status is TunnelStatus.Error
                     val baseSnap = snap ?: current.snapshot
                     val effectiveSnap = if (liveActive) {
                         baseSnap.copy(

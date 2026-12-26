@@ -174,7 +174,9 @@ jobs:
           curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/sing-box-1.14.11-linux-amd64.tar.gz" -o "$TMP/sb-linux.tar.gz"
           tar -xzf "$TMP/sb-linux.tar.gz" -C "$TMP"
           SB_LINUX="$(find "$TMP" -type f -name 'sing-box' | head -n 1)"
-          cat > "$TMP/test-config.json" <<'EOF'
+
+          # 1. Shadowsocks + DoH (detour: proxy) + 60s/30s keep-alives
+          cat > "$TMP/test-ss-doh.json" <<'EOF'
           {
             "log": { "level": "warn", "timestamp": true },
             "dns": {
@@ -184,6 +186,7 @@ jobs:
                   "type": "https",
                   "server": "dns.adguard-dns.com",
                   "path": "/dns-query",
+                  "detour": "proxy",
                   "domain_resolver": "local-dns"
                 },
                 {
@@ -207,13 +210,13 @@ jobs:
               {
                 "type": "shadowsocks",
                 "tag": "proxy",
-                "server": "198.100.154.175",
+                "server": "193.29.139.212",
                 "server_port": 8080,
                 "method": "aes-256-gcm",
                 "password": "test-password",
                 "connect_timeout": "10s",
-                "tcp_keep_alive": "15s",
-                "tcp_keep_alive_interval": "10s",
+                "tcp_keep_alive": "60s",
+                "tcp_keep_alive_interval": "30s",
                 "udp_fragment": true
               },
               { "type": "direct", "tag": "direct" }
@@ -221,8 +224,8 @@ jobs:
             "route": {
               "default_domain_resolver": "local-dns",
               "rules": [
-                { "action": "sniff" },
-                { "protocol": "dns", "action": "hijack-dns" },
+                { "action": "sniff", "timeout": "150ms" },
+                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
                 { "port": [853], "outbound": "direct" },
                 { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
                 { "network": "udp", "port": 443, "action": "reject" },
@@ -234,8 +237,155 @@ jobs:
             }
           }
           EOF
-          "$SB_LINUX" check -c "$TMP/test-config.json"
-          echo "sing-box 1.14.11 config check PASSED"
+          "$SB_LINUX" check -c "$TMP/test-ss-doh.json"
+          echo "PASS: Shadowsocks + DoH"
+
+          # 2. VLESS Reality + DoT IP (1.1.1.1:853 -> type: tls, detour: proxy)
+          cat > "$TMP/test-vless-reality-dot.json" <<'EOF'
+          {
+            "log": { "level": "warn", "timestamp": true },
+            "dns": {
+              "servers": [
+                {
+                  "tag": "remote-dns",
+                  "type": "tls",
+                  "server": "1.1.1.1",
+                  "server_port": 853,
+                  "detour": "proxy"
+                },
+                {
+                  "tag": "local-dns",
+                  "type": "udp",
+                  "server": "94.140.14.14"
+                }
+              ],
+              "final": "remote-dns",
+              "strategy": "ipv4_only"
+            },
+            "inbounds": [
+              {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": 10808
+              }
+            ],
+            "outbounds": [
+              {
+                "type": "vless",
+                "tag": "proxy",
+                "server": "47.253.226.114",
+                "server_port": 443,
+                "uuid": "055a1ce8-2a16-4a0d-a2c2-22826c9b2413",
+                "connect_timeout": "10s",
+                "tcp_keep_alive": "60s",
+                "tcp_keep_alive_interval": "30s",
+                "udp_fragment": true,
+                "flow": "xtls-rprx-vision",
+                "tls": {
+                  "enabled": true,
+                  "server_name": "www.cloudflare.com",
+                  "utls": { "enabled": true, "fingerprint": "chrome" },
+                  "reality": {
+                    "enabled": true,
+                    "public_key": "Svl81isn16RPAFnjtmYw7A6TPnsEPLHuYYaJht65Rzc",
+                    "short_id": ""
+                  }
+                }
+              },
+              { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+              "default_domain_resolver": "local-dns",
+              "rules": [
+                { "action": "sniff", "timeout": "150ms" },
+                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
+                { "port": [853], "outbound": "direct" },
+                { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
+                { "network": "udp", "port": 443, "action": "reject" },
+                { "ip_is_private": true, "outbound": "direct" },
+                { "domain_suffix": [".kg"], "outbound": "direct" },
+                { "ip_cidr": ["::/0"], "action": "reject" }
+              ],
+              "final": "proxy"
+            }
+          }
+          EOF
+          "$SB_LINUX" check -c "$TMP/test-vless-reality-dot.json"
+          echo "PASS: VLESS Reality + DoT (IP)"
+
+          # 3. WireGuard endpoint (with persistent_keepalive_interval) + DoT hostname
+          cat > "$TMP/test-wireguard-dot.json" <<'EOF'
+          {
+            "log": { "level": "warn", "timestamp": true },
+            "dns": {
+              "servers": [
+                {
+                  "tag": "remote-dns",
+                  "type": "tls",
+                  "server": "dns.adguard-dns.com",
+                  "server_port": 853,
+                  "detour": "proxy",
+                  "domain_resolver": "local-dns"
+                },
+                {
+                  "tag": "local-dns",
+                  "type": "udp",
+                  "server": "94.140.14.14"
+                }
+              ],
+              "final": "remote-dns",
+              "strategy": "ipv4_only"
+            },
+            "inbounds": [
+              {
+                "type": "socks",
+                "tag": "socks-in",
+                "listen": "127.0.0.1",
+                "listen_port": 10808
+              }
+            ],
+            "endpoints": [
+              {
+                "type": "wireguard",
+                "tag": "proxy",
+                "address": ["10.0.0.2/32"],
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "mtu": 1280,
+                "peers": [
+                  {
+                    "address": "162.159.192.1",
+                    "port": 2408,
+                    "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                    "persistent_keepalive_interval": 25,
+                    "allowed_ips": ["0.0.0.0/0"]
+                  }
+                ]
+              }
+            ],
+            "outbounds": [
+              { "type": "direct", "tag": "direct" }
+            ],
+            "route": {
+              "default_domain_resolver": "local-dns",
+              "rules": [
+                { "action": "sniff", "timeout": "150ms" },
+                { "protocol": "dns", "port": 53, "action": "hijack-dns" },
+                { "port": [853], "outbound": "direct" },
+                { "ip_cidr": ["94.140.14.14/32", "94.140.15.15/32"], "outbound": "direct" },
+                { "network": "udp", "port": 443, "action": "reject" },
+                { "ip_is_private": true, "outbound": "direct" },
+                { "domain_suffix": [".kg"], "outbound": "direct" },
+                { "ip_cidr": ["::/0"], "action": "reject" }
+              ],
+              "final": "proxy"
+            }
+          }
+          EOF
+          "$SB_LINUX" check -c "$TMP/test-wireguard-dot.json"
+          echo "PASS: WireGuard + DoT (hostname)"
+
+          echo "sing-box 1.14.11 ALL config schema checks PASSED"
           rm -rf "$TMP"
 
       - name: Setup Gradle

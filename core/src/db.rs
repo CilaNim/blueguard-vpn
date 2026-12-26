@@ -292,6 +292,28 @@ impl Database {
             .map_err(db_err)
     }
 
+    pub fn prune_dead_bootstrap_servers(&self, dead_hosts: &[&str]) -> Result<usize, CoreError> {
+        if dead_hosts.is_empty() {
+            return Ok(0);
+        }
+
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "DELETE FROM servers WHERE source = 'public-bootstrap' AND host = ?1",
+                )
+                .map_err(db_err)?;
+            for host in dead_hosts {
+                deleted += stmt.execute(params![host]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(deleted)
+    }
+
     pub fn toggle_favorite(&self, server_id: &str) -> Result<bool, CoreError> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction().map_err(db_err)?;
@@ -681,5 +703,60 @@ mod tests {
         let db = Database::open(Path::new(":memory:")).unwrap();
         let res = db.toggle_favorite("does-not-exist");
         assert!(matches!(res, Err(CoreError::Database(_))));
+    }
+
+    #[test]
+    fn prune_dead_bootstrap_removes_only_matching_bootstrap_rows() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut dead_boot = sample_server(
+            "dead-1",
+            "Dead Bootstrap",
+            "NL",
+            ProtocolKind::Shadowsocks,
+            Some(999),
+            false,
+        );
+        dead_boot.source = "public-bootstrap".to_string();
+        dead_boot.host = "104.16.63.239".to_string();
+
+        let mut live_boot = sample_server(
+            "live-1",
+            "Live Bootstrap",
+            "US",
+            ProtocolKind::Vless,
+            Some(132),
+            false,
+        );
+        live_boot.source = "public-bootstrap".to_string();
+        live_boot.host = "47.253.226.114".to_string();
+
+        let mut user_import = sample_server(
+            "manual-1",
+            "User Imported",
+            "NL",
+            ProtocolKind::Shadowsocks,
+            Some(120),
+            false,
+        );
+        user_import.source = "manual-import".to_string();
+        user_import.host = "104.16.63.239".to_string();
+
+        db.upsert_servers(&[dead_boot, live_boot, user_import])
+            .unwrap();
+
+        let pruned = db
+            .prune_dead_bootstrap_servers(&["104.16.63.239", "47.254.144.142", "198.100.154.175"])
+            .unwrap();
+        assert_eq!(pruned, 1);
+
+        let remaining: Vec<String> = db
+            .list_servers(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(remaining.contains(&"live-1".to_string()));
+        assert!(remaining.contains(&"manual-1".to_string()));
+        assert!(!remaining.contains(&"dead-1".to_string()));
     }
 }
