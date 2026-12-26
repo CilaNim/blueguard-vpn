@@ -378,25 +378,27 @@ class BlueGuardVpnService : VpnService() {
         )
 
         var pausedForPaymentPkg: String? = null
+        var lastStatsAt = SystemClock.elapsedRealtime()
         while (serviceScope.isActive && !userDisconnectRequested) {
-            delay(STATS_POLL_INTERVAL_MS)
+            delay(FG_POLL_INTERVAL_MS)
 
-            // Detect foreground payment/bank/Tulpar/bonus apps (when Usage Access is granted)
+            // Detect foreground payment/bank/Tulpar/bonus apps every 500ms (when Usage Access is granted)
             val fgPkg = PaymentApps.getForegroundPackage(this)
-            if (fgPkg != null && fgPkg != packageName) {
-                if (PaymentApps.isPaymentOrBonusApp(fgPkg)) {
+            if (fgPkg != null) {
+                if (fgPkg != packageName && PaymentApps.isPaymentOrBonusApp(fgPkg)) {
                     if (pausedForPaymentPkg != fgPkg) {
                         pausedForPaymentPkg = fgPkg
+                        val appName = PaymentApps.getAppLabel(fgPkg) ?: fgPkg.substringAfterLast('.')
                         stopAllEngines()
-                        VpnRuntimeState.setReconnecting(node, "Пауза для приложения оплаты")
+                        VpnRuntimeState.setReconnecting(node, "Пауза: $appName")
                         updateNotification(
-                            title = "BlueGuard · Пауза (оплата)",
-                            text = "VPN приостановлен пока открыт банк / Тулпар / бонусы"
+                            title = "BlueGuard · Пауза ($appName)",
+                            text = "VPN отключён на время работы приложения оплаты"
                         )
                     }
                     continue
                 } else if (pausedForPaymentPkg != null) {
-                    // User left the payment app — resume VPN tunnel cleanly
+                    // User left the payment app (including home screen or BlueGuard) — resume VPN cleanly
                     pausedForPaymentPkg = null
                     updateNotification(
                         title = "BlueGuard · ${node.countryName}",
@@ -419,6 +421,10 @@ class BlueGuardVpnService : VpnService() {
             }
 
             val now = SystemClock.elapsedRealtime()
+            if (now - lastStatsAt < STATS_POLL_INTERVAL_MS) {
+                continue
+            }
+            lastStatsAt = now
             val dtSec = ((now - lastCheckAt) / 1000.0).coerceAtLeast(0.5)
             val stats = if (tproxyRunning) {
                 try {
@@ -723,6 +729,7 @@ class BlueGuardVpnService : VpnService() {
         private const val DNS_QUAD9_IP = "9.9.9.9"
         private const val NOTIFICATION_BLUE = 0xFF0F52BA.toInt()
         private const val STATS_POLL_INTERVAL_MS = 2000L
+        private const val FG_POLL_INTERVAL_MS = 500L
         private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 }

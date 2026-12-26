@@ -31,6 +31,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.blueguard.vpn.core.AppSettings
 import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
@@ -326,13 +330,23 @@ fun SettingsScreen(
 
         item {
             val ctx = LocalContext.current
-            val usageGranted = PaymentApps.hasUsageStatsPermission(ctx)
+            val lifecycleOwner = LocalLifecycleOwner.current
+            var usageGranted by remember { mutableStateOf(PaymentApps.hasUsageStatsPermission(ctx)) }
+            DisposableEffect(lifecycleOwner, ctx) {
+                val observer = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        usageGranted = PaymentApps.hasUsageStatsPermission(ctx)
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
             SettingsCard(title = "Банки, Тулпар и бонусы") {
                 Text(
                     text = if (usageGranted) {
-                        "Отслеживание активно: VPN ставится на паузу при открытии банков, Тулпар и бонусных приложений и включается обратно при выходе."
+                        "Отслеживание активно: VPN сам ставится на паузу при открытии банков, Тулпар и бонусных приложений и включается обратно при выходе."
                     } else {
-                        "Исключение банков и Тулпар из туннеля уже работает. Выдайте доступ к статистике использования, чтобы VPN автоматически ставился на паузу."
+                        "Исключение банков и Тулпар из туннеля уже работает. Для автопаузы выдайте доступ к статистике использования (если переключатель серый на Android 13+/HyperOS: Настройки → Приложения → BlueGuard VPN → ⋮ → Разрешить ограниченные настройки)."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = BlueGuardColors.OnSurfaceVariant
@@ -349,7 +363,7 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = if (usageGranted) {
-                            "Открыть настройки доступа"
+                            "Доступ выдан · Открыть настройки"
                         } else {
                             "Разрешить отслеживание приложений"
                         }
