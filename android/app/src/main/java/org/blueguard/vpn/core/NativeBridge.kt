@@ -1,5 +1,6 @@
 package org.blueguard.vpn.core
 
+import androidx.annotation.Keep
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -37,6 +38,26 @@ object NativeBridge {
     external fun saveSettingsJson(settingsJson: String): Boolean
     external fun exportLogs(): String
     external fun clearLogs(): Boolean
+    external fun checkForUpdateJson(
+        currentVersionCode: Int,
+        currentVersionName: String,
+        versionUrl: String
+    ): String
+    external fun downloadUpdateWithProgress(
+        assetUrl: String,
+        expectedSha256: String,
+        destDir: String,
+        filename: String,
+        callback: UpdateProgressCallback
+    ): String
+    external fun getUpdateStateJson(): String
+    external fun recordInstalledVersion(versionCode: Int, versionName: String): Boolean
+}
+
+@Keep
+interface UpdateProgressCallback {
+    @Keep
+    fun onProgress(percent: Int)
 }
 
 val BlueGuardJson: Json = Json {
@@ -187,3 +208,40 @@ fun extractNativeError(rawJson: String): String? {
         null
     }
 }
+
+@Serializable
+data class PlatformAsset(
+    val url: String,
+    val sha256: String
+)
+
+@Serializable
+data class VersionManifest(
+    @SerialName("version_code") val versionCode: Int,
+    @SerialName("version_name") val versionName: String,
+    val changelog: String = "",
+    val android: PlatformAsset? = null,
+    val windows: PlatformAsset? = null
+)
+
+@Serializable
+data class UpdateCheckResult(
+    val available: Boolean = false,
+    val manifest: VersionManifest? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class UpdateDownloadResult(
+    val path: String? = null,
+    val error: String? = null
+)
+
+@Serializable
+data class UpdateState(
+    @SerialName("current_version_code") val currentVersionCode: Int = 0,
+    @SerialName("current_version_name") val currentVersionName: String = "",
+    @SerialName("last_check_unix") val lastCheckUnix: Long = 0L,
+    @SerialName("last_remote_version_code") val lastRemoteVersionCode: Int? = null,
+    @SerialName("last_remote_version_name") val lastRemoteVersionName: String? = null
+)

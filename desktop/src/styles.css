@@ -1259,3 +1259,64 @@ svg * {
   justify-content: flex-end;
   gap: 8px;
 }
+
+/* Auto-Update Banner & Settings Card */
+.update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-card);
+  border: 1.5px solid var(--accent-primary);
+  box-shadow: var(--shadow-sm);
+  flex-shrink: 0;
+}
+
+.update-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.update-banner-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-accent);
+}
+
+.update-banner-changelog {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.35;
+  white-space: pre-line;
+  max-height: 76px;
+  overflow-y: auto;
+}
+
+.update-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.update-banner-actions .btn-primary {
+  flex: 1;
+}
+
+.update-last-check {
+  margin: 0;
+}
+
+.update-check-btn {
+  flex: 1;
+}

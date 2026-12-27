@@ -267,6 +267,20 @@ async function run() {
     await page.click("#confirm-clear-logs-btn");
     await page.waitForTimeout(150);
 
+    // Check updates card
+    assert.equal(await page.locator("#app-version-label").isVisible(), true, "App version label must be visible");
+    const appVersionText = (await page.textContent("#app-version-label"))?.trim() || "";
+    assert.match(appVersionText, /^v\d+\.\d+\.\d+\s*\(\d+\)$/, `Unexpected app version label: ${appVersionText}`);
+    assert.equal(await page.locator("#check-updates-btn").isVisible(), true, "Check updates button must be visible");
+    await page.click("#check-updates-btn");
+    await page.waitForSelector("#update-settings-notice:not([hidden])");
+    const updateNoticeText = (await page.textContent("#update-settings-notice"))?.trim() || "";
+    assert.match(
+      updateNoticeText,
+      /Автообновление работает в установленном приложении Windows/,
+      `Unexpected preview update notice: ${updateNoticeText}`
+    );
+
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, "settings.png") });
     paletteViolations.push(...(await auditPalette(page, "settings")));
 

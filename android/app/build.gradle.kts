@@ -16,6 +16,13 @@ android {
         versionCode = 20
         versionName = "1.3.4"
 
+        val versionJsonUrl = (System.getenv("BLUEGUARD_VERSION_JSON_URL")
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://pub-blueguard.r2.dev/version.json")
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+        buildConfigField("String", "VERSION_JSON_URL", "\"$versionJsonUrl\"")
+
         ndk {
             abiFilters += "arm64-v8a"
         }

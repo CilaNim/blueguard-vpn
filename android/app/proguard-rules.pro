@@ -5,6 +5,14 @@
     *;
 }
 
+# Keep updater JNI progress callback interface and implementations intact for R8.
+-keep interface org.blueguard.vpn.core.UpdateProgressCallback {
+    void onProgress(int);
+}
+-keep class * implements org.blueguard.vpn.core.UpdateProgressCallback {
+    void onProgress(int);
+}
+
 # Keep hev-socks5-tunnel JNI bridge intact for RegisterNatives.
 -keep class hev.htproxy.TProxyService {
     native <methods>;

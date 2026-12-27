@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         val dbPath = File(filesDir, "blueguard.db").absolutePath
+        viewModel.cleanStaleUpdates(applicationContext)
         viewModel.initialize(dbPath)
         requestNotificationPermissionIfNeeded()
 
@@ -152,7 +153,14 @@ class MainActivity : ComponentActivity() {
                                 uiState = uiState,
                                 onToggleConnection = { handleConnectionToggle() },
                                 onOpenServers = { currentTab = 1 },
-                                onDismissError = { viewModel.clearError() }
+                                onDismissError = { viewModel.clearError() },
+                                onDownloadUpdate = {
+                                    viewModel.downloadAndInstallUpdate(applicationContext)
+                                },
+                                onInstallUpdate = {
+                                    viewModel.installDownloadedUpdate(applicationContext)
+                                },
+                                onDismissUpdateBanner = viewModel::dismissUpdateBanner
                             )
 
                             1 -> CountriesScreen(
@@ -186,13 +194,25 @@ class MainActivity : ComponentActivity() {
                                 onDismissLogs = viewModel::dismissExportedLogs,
                                 onClearLogs = { viewModel.clearLogs(applicationContext) },
                                 onDismissError = viewModel::clearError,
-                                onDismissInfo = viewModel::clearInfo
+                                onDismissInfo = viewModel::clearInfo,
+                                onCheckUpdates = { viewModel.checkForUpdates(manual = true) },
+                                onDownloadUpdate = {
+                                    viewModel.downloadAndInstallUpdate(applicationContext)
+                                },
+                                onInstallUpdate = {
+                                    viewModel.installDownloadedUpdate(applicationContext)
+                                }
                             )
                         }
                     }
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.onResumeCheckInstallPermission(applicationContext)
     }
 
     private fun handleConnectionToggle() {

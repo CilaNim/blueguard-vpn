@@ -28,6 +28,28 @@
     <main class="main-viewport">
       <!-- Screen 1: Главная -->
       <section class="screen is-active" id="screen-dashboard" data-screen="dashboard" aria-label="Главная">
+        <div class="update-banner" id="update-banner" role="region" aria-label="Доступно обновление" hidden>
+          <div class="update-banner-head">
+            <span class="update-banner-title" id="update-banner-title">Доступно обновление</span>
+            <span class="proto-badge" id="update-banner-version">v1.3.5</span>
+          </div>
+          <p class="update-banner-changelog" id="update-banner-changelog"></p>
+          <div class="update-progress" id="update-banner-progress" hidden>
+            <div class="progress-header">
+              <span class="progress-stage" id="update-banner-progress-label">Загрузка обновления...</span>
+              <span class="progress-stats" id="update-banner-progress-pct">0%</span>
+            </div>
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="update-progress-track">
+              <div class="progress-fill" id="update-progress-fill"></div>
+            </div>
+          </div>
+          <div class="banner banner-error" id="update-banner-error" role="alert" hidden></div>
+          <div class="update-banner-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="update-apply-btn">Обновить и перезапустить</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="update-later-btn">Позже</button>
+          </div>
+        </div>
+
         <div class="dashboard-center">
           <div class="power-stage" id="power-stage" data-state="disconnected">
             <span class="pulse-ring pulse-ring-1" aria-hidden="true"></span>
@@ -260,6 +282,30 @@
             </div>
 
             <div class="banner" id="logs-notice" role="status" hidden></div>
+          </div>
+
+          <div class="settings-card">
+            <div class="settings-heading-row">
+              <h2 class="settings-heading">Обновления</h2>
+              <span class="proto-badge" id="app-version-label">v1.3.4 (20)</span>
+            </div>
+            <p class="setting-desc update-last-check" id="update-last-check">Последняя проверка: не выполнялась</p>
+
+            <div class="action-row">
+              <button type="button" class="btn btn-secondary update-check-btn" id="check-updates-btn">Проверить обновления</button>
+            </div>
+
+            <div class="update-progress" id="update-settings-progress" hidden>
+              <div class="progress-header">
+                <span class="progress-stage" id="update-settings-progress-label">Загрузка обновления...</span>
+                <span class="progress-stats" id="update-settings-progress-pct">0%</span>
+              </div>
+              <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="update-settings-progress-track">
+                <div class="progress-fill" id="update-settings-progress-fill"></div>
+              </div>
+            </div>
+
+            <div class="banner" id="update-settings-notice" role="status" hidden></div>
           </div>
         </div>
       </section>

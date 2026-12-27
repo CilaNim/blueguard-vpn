@@ -9,6 +9,11 @@
     logs: "blueguard.logs.v1",
   };
 
+  const FALLBACK_APP_VERSION = {
+    version_code: 20,
+    version_name: "1.3.4",
+  };
+
   const DEFAULT_SETTINGS = {
     auto_connect: false,
     kill_switch: true,
@@ -75,6 +80,12 @@
     protocolFilter: "ALL",
     settings: { ...DEFAULT_SETTINGS },
     refreshing: false,
+    appVersion: { ...FALLBACK_APP_VERSION },
+    updateState: null,
+    availableUpdate: null,
+    updateDismissedVersionCode: null,
+    checkingUpdate: false,
+    downloadingUpdate: false,
     connectedAtMs: null,
     uptimeTimer: null,
     metricsTimer: null,
@@ -142,6 +153,29 @@
     submitImportBtn: document.getElementById("submit-import-btn"),
     importTextarea: document.getElementById("import-textarea"),
     importError: document.getElementById("import-error"),
+
+    updateBanner: document.getElementById("update-banner"),
+    updateBannerTitle: document.getElementById("update-banner-title"),
+    updateBannerVersion: document.getElementById("update-banner-version"),
+    updateBannerChangelog: document.getElementById("update-banner-changelog"),
+    updateBannerProgress: document.getElementById("update-banner-progress"),
+    updateBannerProgressLabel: document.getElementById("update-banner-progress-label"),
+    updateBannerProgressPct: document.getElementById("update-banner-progress-pct"),
+    updateProgressTrack: document.getElementById("update-progress-track"),
+    updateProgressFill: document.getElementById("update-progress-fill"),
+    updateBannerError: document.getElementById("update-banner-error"),
+    updateApplyBtn: document.getElementById("update-apply-btn"),
+    updateLaterBtn: document.getElementById("update-later-btn"),
+
+    appVersionLabel: document.getElementById("app-version-label"),
+    updateLastCheck: document.getElementById("update-last-check"),
+    checkUpdatesBtn: document.getElementById("check-updates-btn"),
+    updateSettingsProgress: document.getElementById("update-settings-progress"),
+    updateSettingsProgressLabel: document.getElementById("update-settings-progress-label"),
+    updateSettingsProgressPct: document.getElementById("update-settings-progress-pct"),
+    updateSettingsProgressTrack: document.getElementById("update-settings-progress-track"),
+    updateSettingsProgressFill: document.getElementById("update-settings-progress-fill"),
+    updateSettingsNotice: document.getElementById("update-settings-notice"),
 
     screens: Array.from(document.querySelectorAll(".screen")),
     navTabs: Array.from(document.querySelectorAll(".nav-tab")),
@@ -746,6 +780,44 @@
       }
       writeJsonStorage(STORAGE_KEYS.logs, []);
     },
+
+    async getAppVersion() {
+      if (isTauri) {
+        return tauriCore.invoke("get_app_version");
+      }
+      return { ...FALLBACK_APP_VERSION };
+    },
+
+    async getUpdateState() {
+      if (isTauri) {
+        return tauriCore.invoke("get_update_state");
+      }
+      return null;
+    },
+
+    async checkForUpdate() {
+      if (isTauri) {
+        return tauriCore.invoke("check_for_update");
+      }
+      return {
+        preview: true,
+        message: "Автообновление работает в установленном приложении Windows",
+      };
+    },
+
+    async downloadAndApplyUpdate(asset, versionName) {
+      if (isTauri) {
+        return tauriCore.invoke("download_and_apply_update", {
+          assetUrl: asset.url,
+          expectedSha256: asset.sha256,
+          versionName,
+        });
+      }
+      return {
+        preview: true,
+        message: "Автообновление работает в установленном приложении Windows",
+      };
+    },
   };
 
   // UI helpers
@@ -989,6 +1061,69 @@
 
     el.dnsPrimaryInput.value = state.settings.dns_primary || "";
     el.dnsSecondaryInput.value = state.settings.dns_secondary || "";
+    renderUpdateSection();
+  }
+
+  function formatLastCheck(unixSeconds) {
+    if (!unixSeconds || unixSeconds <= 0) {
+      return "Последняя проверка: не выполнялась";
+    }
+    const formatted = new Date(unixSeconds * 1000).toLocaleString("ru-RU", {
+      day: "2-digit",
+      month: "2-digit",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+    return `Последняя проверка: ${formatted}`;
+  }
+
+  function renderUpdateSection() {
+    el.appVersionLabel.textContent = `v${state.appVersion.version_name} (${state.appVersion.version_code})`;
+    el.updateLastCheck.textContent = formatLastCheck(state.updateState?.last_check_unix);
+  }
+
+  function renderUpdateProgress(percent, label) {
+    if (percent === null || percent === undefined) {
+      el.updateBannerProgress.hidden = true;
+      el.updateSettingsProgress.hidden = true;
+      return;
+    }
+
+    const pct = Math.min(100, Math.max(0, Math.round(Number(percent) || 0)));
+    const text = label || (pct >= 100 ? "Проверка контрольной суммы..." : "Загрузка обновления...");
+
+    el.updateBannerProgress.hidden = false;
+    el.updateBannerProgressLabel.textContent = text;
+    el.updateBannerProgressPct.textContent = `${pct}%`;
+    el.updateProgressTrack.setAttribute("aria-valuenow", String(pct));
+    el.updateProgressFill.style.width = `${pct}%`;
+
+    el.updateSettingsProgress.hidden = false;
+    el.updateSettingsProgressLabel.textContent = text;
+    el.updateSettingsProgressPct.textContent = `${pct}%`;
+    el.updateSettingsProgressTrack.setAttribute("aria-valuenow", String(pct));
+    el.updateSettingsProgressFill.style.width = `${pct}%`;
+  }
+
+  function renderUpdateBanner() {
+    const manifest = state.availableUpdate;
+    const hasWindowsAsset = Boolean(manifest?.windows?.url && manifest?.windows?.sha256);
+    const dismissed = manifest && state.updateDismissedVersionCode === manifest.version_code;
+    const visible = Boolean(manifest && hasWindowsAsset && (!dismissed || state.downloadingUpdate));
+
+    el.updateBanner.hidden = !visible;
+    if (!visible) return;
+
+    el.updateBannerTitle.textContent = state.downloadingUpdate
+      ? "Установка обновления"
+      : "Доступно обновление";
+    el.updateBannerVersion.textContent = `v${manifest.version_name}`;
+    el.updateBannerChangelog.textContent = manifest.changelog
+      ? manifest.changelog.trim()
+      : "Улучшения стабильности и безопасности.";
+    el.updateApplyBtn.disabled = state.downloadingUpdate;
+    el.updateLaterBtn.disabled = state.downloadingUpdate;
   }
 
   function flashSavedBadge() {
@@ -1181,6 +1316,109 @@
     }
   }
 
+  async function handleCheckUpdates({ silent = false } = {}) {
+    if (state.checkingUpdate || state.downloadingUpdate) return;
+    state.checkingUpdate = true;
+    el.checkUpdatesBtn.disabled = true;
+    const prevText = el.checkUpdatesBtn.textContent;
+    el.checkUpdatesBtn.textContent = "Проверка...";
+    if (!silent) {
+      setNotice(el.updateSettingsNotice, "");
+    }
+
+    try {
+      const result = await bridge.checkForUpdate();
+      if (result && result.preview) {
+        if (!silent) {
+          setNotice(el.updateSettingsNotice, result.message, false);
+        }
+        return;
+      }
+
+      if (result && typeof result.version_code === "number") {
+        state.availableUpdate = result;
+        state.updateDismissedVersionCode = null;
+        renderUpdateBanner();
+        if (result.windows) {
+          setNotice(
+            el.updateSettingsNotice,
+            `Доступна новая версия v${result.version_name}. Нажмите «Обновить и перезапустить» на главной.`,
+            false
+          );
+        } else {
+          setNotice(
+            el.updateSettingsNotice,
+            `Найдена версия v${result.version_name}, но сборка для Windows пока не опубликована.`,
+            false
+          );
+        }
+      } else {
+        state.availableUpdate = null;
+        renderUpdateBanner();
+        if (!silent) {
+          setNotice(el.updateSettingsNotice, "У вас установлена последняя версия.", false);
+        }
+      }
+
+      if (isTauri) {
+        try {
+          state.updateState = await bridge.getUpdateState();
+        } catch {
+          // Non-fatal if persisted timestamp cannot be reloaded
+        }
+        renderUpdateSection();
+      }
+    } catch (err) {
+      if (!silent) {
+        setNotice(
+          el.updateSettingsNotice,
+          `Не удалось проверить обновления: ${err.message || err}`,
+          true
+        );
+      }
+    } finally {
+      state.checkingUpdate = false;
+      el.checkUpdatesBtn.disabled = false;
+      el.checkUpdatesBtn.textContent = prevText;
+    }
+  }
+
+  async function handleApplyUpdate() {
+    const manifest = state.availableUpdate;
+    if (state.downloadingUpdate || !manifest?.windows) return;
+
+    state.downloadingUpdate = true;
+    setNotice(el.updateBannerError, "");
+    setNotice(el.updateSettingsNotice, "");
+    renderUpdateBanner();
+    renderUpdateProgress(0, "Загрузка обновления...");
+
+    try {
+      const result = await bridge.downloadAndApplyUpdate(manifest.windows, manifest.version_name);
+      if (result && result.preview) {
+        state.downloadingUpdate = false;
+        renderUpdateProgress(null);
+        renderUpdateBanner();
+        setNotice(el.updateSettingsNotice, result.message, false);
+        return;
+      }
+
+      renderUpdateProgress(100, "Перезапуск приложения...");
+      setNotice(
+        el.updateSettingsNotice,
+        "Обновление загружено и проверено. Приложение сейчас перезапустится.",
+        false
+      );
+    } catch (err) {
+      state.downloadingUpdate = false;
+      renderUpdateProgress(null);
+      renderUpdateBanner();
+      const message = `Не удалось обновить приложение: ${err.message || err}`;
+      setNotice(el.updateBannerError, message, true);
+      setNotice(el.updateSettingsNotice, message, true);
+    }
+  }
+
   function wireEvents() {
     for (const tab of el.navTabs) {
       tab.addEventListener("click", () => switchTab(tab.dataset.tab));
@@ -1283,6 +1521,16 @@
       el.clearLogsConfirm.hidden = true;
     });
     el.confirmClearLogsBtn.addEventListener("click", () => void handleClearLogsConfirmed());
+
+    el.checkUpdatesBtn.addEventListener("click", () => void handleCheckUpdates({ silent: false }));
+    el.updateApplyBtn.addEventListener("click", () => void handleApplyUpdate());
+    el.updateLaterBtn.addEventListener("click", () => {
+      if (state.availableUpdate) {
+        state.updateDismissedVersionCode = state.availableUpdate.version_code;
+      }
+      setNotice(el.updateBannerError, "");
+      renderUpdateBanner();
+    });
   }
 
   async function pollSnapshot() {
@@ -1318,6 +1566,28 @@
       } catch {
         // Fallback if event permission is unavailable
       }
+      try {
+        await tauriEvent.listen("update-progress", (event) => {
+          renderUpdateProgress(event.payload);
+        });
+      } catch {
+        // Fallback if event permission is unavailable
+      }
+    }
+
+    try {
+      const version = await bridge.getAppVersion();
+      if (version && typeof version.version_code === "number" && version.version_name) {
+        state.appVersion = version;
+      }
+    } catch {
+      state.appVersion = { ...FALLBACK_APP_VERSION };
+    }
+
+    try {
+      state.updateState = await bridge.getUpdateState();
+    } catch {
+      state.updateState = null;
     }
 
     try {
@@ -1327,9 +1597,14 @@
     }
 
     renderSettings();
+    renderUpdateBanner();
     await reloadServers();
     await pollSnapshot();
     void refreshExternalIp();
+
+    if (isTauri) {
+      void handleCheckUpdates({ silent: true });
+    }
 
     state.metricsTimer = setInterval(() => void pollSnapshot(), 1800);
     state.uptimeTimer = setInterval(() => {

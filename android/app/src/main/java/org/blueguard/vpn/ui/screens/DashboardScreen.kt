@@ -24,6 +24,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,6 +44,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.blueguard.vpn.core.TunnelStatus
+import org.blueguard.vpn.core.VersionManifest
+import org.blueguard.vpn.ui.UpdateUiState
 import org.blueguard.vpn.ui.VpnUiState
 import org.blueguard.vpn.ui.theme.BlueGuardColors
 import java.util.Locale
@@ -51,6 +56,9 @@ fun DashboardScreen(
     onToggleConnection: () -> Unit,
     onOpenServers: () -> Unit,
     onDismissError: () -> Unit,
+    onDownloadUpdate: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
+    onDismissUpdateBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val status = uiState.snapshot.status
@@ -108,6 +116,18 @@ fun DashboardScreen(
             ErrorBanner(
                 message = bannerMessage,
                 onDismiss = onDismissError
+            )
+        }
+
+        val updateManifest = uiState.updateState.availableManifest
+        if (updateManifest != null && !uiState.updateState.bannerDismissed) {
+            Spacer(modifier = Modifier.height(12.dp))
+            UpdateBannerCard(
+                manifest = updateManifest,
+                updateState = uiState.updateState,
+                onUpdate = onDownloadUpdate,
+                onInstall = onInstallUpdate,
+                onDismiss = onDismissUpdateBanner
             )
         }
 
@@ -420,6 +440,118 @@ private fun StatusPill(text: String) {
             style = MaterialTheme.typography.labelSmall,
             color = BlueGuardColors.OnSurfaceVariant
         )
+    }
+}
+
+@Composable
+private fun UpdateBannerCard(
+    manifest: VersionManifest,
+    updateState: UpdateUiState,
+    onUpdate: () -> Unit,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val hasError = !updateState.errorMessage.isNullOrBlank()
+    val hasDownloadedApk = !updateState.downloadedApkPath.isNullOrBlank()
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = BlueGuardColors.SurfaceVariant,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (hasError) BlueGuardColors.ErrorBorder else BlueGuardColors.Secondary
+        )
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Доступна v${manifest.versionName}",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = BlueGuardColors.OnBackground,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!updateState.isDownloading) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Позже",
+                        modifier = Modifier.clickable(onClick = onDismiss),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = BlueGuardColors.OnSurfaceVariant
+                    )
+                }
+            }
+
+            if (manifest.changelog.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = manifest.changelog,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (updateState.isDownloading) {
+                Spacer(modifier = Modifier.height(10.dp))
+                LinearProgressIndicator(
+                    progress = { updateState.downloadProgress.coerceIn(0, 100) / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = BlueGuardColors.Primary,
+                    trackColor = BlueGuardColors.SecondaryContainer
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Загрузка: ${updateState.downloadProgress}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = BlueGuardColors.Primary
+                )
+            }
+
+            if (hasError) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp),
+                    color = BlueGuardColors.Background,
+                    border = BorderStroke(1.dp, BlueGuardColors.ErrorBorder)
+                ) {
+                    Text(
+                        text = updateState.errorMessage.orEmpty(),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.OnSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            if (!updateState.isDownloading) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = if (hasDownloadedApk) onInstall else onUpdate,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BlueGuardColors.Primary,
+                        contentColor = BlueGuardColors.White
+                    )
+                ) {
+                    Text(text = if (hasDownloadedApk) "Установить" else "Обновить")
+                }
+            }
+        }
     }
 }
 

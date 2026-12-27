@@ -21,6 +21,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -47,7 +48,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.blueguard.vpn.BuildConfig
 import org.blueguard.vpn.core.AppSettings
+import org.blueguard.vpn.core.AppUpdater
 import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.SettingsBackup
@@ -66,6 +69,9 @@ fun SettingsScreen(
     onClearLogs: () -> Unit,
     onDismissError: () -> Unit,
     onDismissInfo: () -> Unit,
+    onCheckUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onInstallUpdate: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
@@ -324,6 +330,145 @@ fun SettingsScreen(
                         )
                     ) {
                         Text(text = "Очистить логи")
+                    }
+                }
+            }
+        }
+
+        item {
+            val update = uiState.updateState
+            val manifest = update.availableManifest
+            val hasDownloadedApk = !update.downloadedApkPath.isNullOrBlank()
+
+            SettingsCard(title = "Обновления") {
+                Text(
+                    text = "Текущая версия: v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = BlueGuardColors.OnBackground
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Последняя проверка: ${AppUpdater.formatLastCheck(update.lastCheckUnix)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant
+                )
+
+                if (update.isChecking) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = BlueGuardColors.Primary,
+                        trackColor = BlueGuardColors.SecondaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Проверка обновлений…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.Primary
+                    )
+                } else if (update.isDownloading) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        progress = { update.downloadProgress.coerceIn(0, 100) / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp)),
+                        color = BlueGuardColors.Primary,
+                        trackColor = BlueGuardColors.SecondaryContainer
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Загрузка v${manifest?.versionName.orEmpty()}: ${update.downloadProgress}%",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.Primary
+                    )
+                } else if (!update.errorMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = BlueGuardColors.Background,
+                        border = BorderStroke(1.dp, BlueGuardColors.ErrorBorder)
+                    ) {
+                        Text(
+                            text = update.errorMessage,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BlueGuardColors.OnSurfaceVariant
+                        )
+                    }
+                } else if (manifest != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = "Доступна версия v${manifest.versionName}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = BlueGuardColors.Primary
+                    )
+                    if (manifest.changelog.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = manifest.changelog,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BlueGuardColors.OnSurfaceVariant
+                        )
+                    }
+                } else if (!update.upToDateMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = update.upToDateMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BlueGuardColors.Primary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                if (manifest != null && !update.isDownloading) {
+                    Button(
+                        onClick = if (hasDownloadedApk) onInstallUpdate else onDownloadUpdate,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlueGuardColors.Primary,
+                            contentColor = BlueGuardColors.White
+                        )
+                    ) {
+                        Text(
+                            text = if (hasDownloadedApk) {
+                                "Установить APK"
+                            } else {
+                                "Скачать и установить"
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        enabled = uiState.engineReady && !update.isChecking,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, BlueGuardColors.Primary),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = BlueGuardColors.Primary
+                        )
+                    ) {
+                        Text(text = "Проверить обновления")
+                    }
+                } else {
+                    Button(
+                        onClick = onCheckUpdates,
+                        enabled = uiState.engineReady && !update.isChecking && !update.isDownloading,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BlueGuardColors.Primary,
+                            contentColor = BlueGuardColors.White
+                        )
+                    ) {
+                        Text(text = "Проверить обновления")
                     }
                 }
             }

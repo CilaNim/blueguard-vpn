@@ -4,12 +4,13 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::models::{AppSettings, ProtocolKind};
+use crate::updater::PlatformAsset;
 use crate::BlueGuardEngine;
 
 static ENGINE: OnceLock<Arc<BlueGuardEngine>> = OnceLock::new();
@@ -265,6 +266,133 @@ pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_clearLogs<'local
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
         let engine = get_engine()?;
         engine.clear_logs().map_err(|e| e.to_string())
+    }));
+
+    match outcome {
+        Ok(Ok(())) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_checkForUpdateJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    current_version_code: jint,
+    current_version_name: JString<'local>,
+    version_url: JString<'local>,
+) -> jstring {
+    run_json_call(&mut env, |env| {
+        let engine = get_engine()?;
+        let rt = get_or_init_runtime()?;
+        let code = u32::try_from(current_version_code)
+            .map_err(|_| "currentVersionCode must be non-negative".to_string())?;
+        let name = read_jstring(env, &current_version_name)?;
+        let url = read_jstring(env, &version_url)?;
+        let url_opt = if url.trim().is_empty() {
+            None
+        } else {
+            Some(url.as_str())
+        };
+
+        let manifest = rt
+            .block_on(engine.check_for_update(code, &name, url_opt))
+            .map_err(|e| e.to_string())?;
+
+        let payload = match manifest {
+            Some(m) => serde_json::json!({ "available": true, "manifest": m }),
+            None => serde_json::json!({ "available": false }),
+        };
+        Ok(payload.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_downloadUpdateWithProgress<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    asset_url: JString<'local>,
+    expected_sha256: JString<'local>,
+    dest_dir: JString<'local>,
+    filename: JString<'local>,
+    callback: JObject<'local>,
+) -> jstring {
+    run_json_call(&mut env, |env| {
+        let engine = Arc::clone(get_engine()?);
+        let rt = get_or_init_runtime()?;
+        let url_str = read_jstring(env, &asset_url)?;
+        let sha_str = read_jstring(env, &expected_sha256)?;
+        let dest_str = read_jstring(env, &dest_dir)?;
+        let file_str = read_jstring(env, &filename)?;
+        let has_callback = !callback.is_null();
+
+        let asset = PlatformAsset {
+            url: url_str,
+            sha256: sha_str,
+        };
+
+        // Capacity 128 guarantees every distinct percent step (0..=100) fits without dropping 100.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(128);
+        let handle = rt.spawn(async move {
+            engine
+                .download_update(&asset, Path::new(&dest_str), &file_str, move |pct| {
+                    let _ = tx.try_send(pct);
+                })
+                .await
+        });
+
+        while let Some(pct) = rx.blocking_recv() {
+            if has_callback {
+                let call_res = env.call_method(
+                    &callback,
+                    "onProgress",
+                    "(I)V",
+                    &[JValue::Int(jint::from(pct))],
+                );
+                if call_res.is_err() {
+                    let _ = env.exception_clear();
+                }
+            }
+        }
+
+        let path = rt
+            .block_on(handle)
+            .map_err(|e| format!("download task failed: {e}"))?
+            .map_err(|e| e.to_string())?;
+
+        Ok(serde_json::json!({ "path": path.to_string_lossy() }).to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_getUpdateStateJson<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jstring {
+    run_json_call(&mut env, |_env| {
+        let engine = get_engine()?;
+        let state = engine.get_update_state().map_err(|e| e.to_string())?;
+        serde_json::to_string(&state).map_err(|e| e.to_string())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_blueguard_vpn_core_NativeBridge_recordInstalledVersion<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    version_code: jint,
+    version_name: JString<'local>,
+) -> jboolean {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<(), String> {
+        let engine = get_engine()?;
+        let code = u32::try_from(version_code)
+            .map_err(|_| "versionCode must be non-negative".to_string())?;
+        let name = read_jstring(&mut env, &version_name)?;
+        engine
+            .record_installed_version(code, &name)
+            .map_err(|e| e.to_string())
     }));
 
     match outcome {

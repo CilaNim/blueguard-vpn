@@ -6,10 +6,12 @@ pub mod jni_bridge;
 pub mod metrics;
 pub mod models;
 pub mod tunnel;
+pub mod updater;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use chrono::Utc;
 use tokio::sync::mpsc;
 
 pub use crate::checker::NodeChecker;
@@ -21,6 +23,7 @@ pub use crate::models::{
     TunnelSnapshot, TunnelStatus,
 };
 pub use crate::tunnel::TunnelManager;
+pub use crate::updater::{PlatformAsset, UpdateError, UpdateState, VersionManifest};
 
 pub struct BlueGuardEngine {
     db: Arc<Database>,
@@ -177,5 +180,91 @@ impl BlueGuardEngine {
 
     pub fn clear_logs(&self) -> Result<(), CoreError> {
         self.db.clear_logs()
+    }
+
+    pub async fn check_for_update(
+        &self,
+        current_version_code: u32,
+        current_version_name: &str,
+        url_override: Option<&str>,
+    ) -> Result<Option<VersionManifest>, UpdateError> {
+        let target_url = url_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(updater::resolve_version_json_url);
+
+        let result = updater::check_for_update_from_url(&target_url, current_version_code).await?;
+
+        let state = UpdateState {
+            current_version_code,
+            current_version_name: current_version_name.to_string(),
+            last_check_unix: Utc::now().timestamp(),
+            last_remote_version_code: result.as_ref().map(|m| m.version_code),
+            last_remote_version_name: result.as_ref().map(|m| m.version_name.clone()),
+        };
+        self.db
+            .save_update_state(&state)
+            .map_err(|err| UpdateError::Database(err.to_string()))?;
+
+        let _ = self.db.append_log(
+            "INFO",
+            "blueguard::updater",
+            &match &result {
+                Some(manifest) => format!(
+                    "update available: {} ({})",
+                    manifest.version_name, manifest.version_code
+                ),
+                None => format!("up to date at {current_version_name} ({current_version_code})"),
+            },
+        );
+
+        Ok(result)
+    }
+
+    pub async fn download_update<F>(
+        &self,
+        asset: &PlatformAsset,
+        dest_dir: &Path,
+        filename: &str,
+        progress_cb: F,
+    ) -> Result<PathBuf, UpdateError>
+    where
+        F: FnMut(u8) + Send,
+    {
+        updater::download_and_verify(asset, dest_dir, filename, progress_cb).await
+    }
+
+    pub fn get_update_state(&self) -> Result<Option<UpdateState>, CoreError> {
+        self.db.get_update_state()
+    }
+
+    pub fn record_installed_version(
+        &self,
+        version_code: u32,
+        version_name: &str,
+    ) -> Result<(), CoreError> {
+        let next = match self.db.get_update_state()? {
+            Some(mut state) => {
+                state.current_version_code = version_code;
+                state.current_version_name = version_name.to_string();
+                if matches!(
+                    state.last_remote_version_code,
+                    Some(remote) if remote <= version_code
+                ) {
+                    state.last_remote_version_code = None;
+                    state.last_remote_version_name = None;
+                }
+                state
+            }
+            None => UpdateState {
+                current_version_code: version_code,
+                current_version_name: version_name.to_string(),
+                last_check_unix: 0,
+                last_remote_version_code: None,
+                last_remote_version_name: None,
+            },
+        };
+        self.db.save_update_state(&next)
     }
 }

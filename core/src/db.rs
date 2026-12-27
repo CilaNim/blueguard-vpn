@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::models::{AppSettings, CoreError, LogEntry, ProtocolKind, ServerNode};
+use crate::updater::UpdateState;
 
 const MAX_LOG_ROWS: i64 = 5000;
 
@@ -47,6 +48,15 @@ CREATE TABLE IF NOT EXISTS local_logs (
     level          TEXT NOT NULL,
     target         TEXT NOT NULL,
     message        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS update_state (
+    id                       INTEGER PRIMARY KEY CHECK (id = 1),
+    current_version_code     INTEGER NOT NULL,
+    current_version_name     TEXT NOT NULL,
+    last_check_unix          INTEGER NOT NULL,
+    last_remote_version_code INTEGER,
+    last_remote_version_name TEXT
 );
 "#;
 
@@ -489,6 +499,71 @@ impl Database {
         conn.execute("DELETE FROM local_logs", []).map_err(db_err)?;
         Ok(())
     }
+
+    pub fn get_update_state(&self) -> Result<Option<UpdateState>, CoreError> {
+        let conn = self.lock_conn();
+        conn.query_row(
+            r#"
+            SELECT
+                current_version_code,
+                current_version_name,
+                last_check_unix,
+                last_remote_version_code,
+                last_remote_version_name
+            FROM update_state
+            WHERE id = 1
+            "#,
+            [],
+            |row| {
+                let current_code_raw: i64 = row.get(0)?;
+                let remote_code_raw: Option<i64> = row.get(3)?;
+                Ok(UpdateState {
+                    current_version_code: u32::try_from(current_code_raw).unwrap_or(0),
+                    current_version_name: row.get(1)?,
+                    last_check_unix: row.get(2)?,
+                    last_remote_version_code: remote_code_raw.and_then(|v| u32::try_from(v).ok()),
+                    last_remote_version_name: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn save_update_state(&self, state: &UpdateState) -> Result<(), CoreError> {
+        let current_code_i64 = i64::from(state.current_version_code);
+        let remote_code_i64 = state.last_remote_version_code.map(i64::from);
+
+        let conn = self.lock_conn();
+        conn.execute(
+            r#"
+            INSERT INTO update_state (
+                id,
+                current_version_code,
+                current_version_name,
+                last_check_unix,
+                last_remote_version_code,
+                last_remote_version_name
+            ) VALUES (1, ?1, ?2, ?3, ?4, ?5)
+            ON CONFLICT(id) DO UPDATE SET
+                current_version_code     = excluded.current_version_code,
+                current_version_name     = excluded.current_version_name,
+                last_check_unix          = excluded.last_check_unix,
+                last_remote_version_code = excluded.last_remote_version_code,
+                last_remote_version_name = excluded.last_remote_version_name
+            "#,
+            params![
+                current_code_i64,
+                state.current_version_name,
+                state.last_check_unix,
+                remote_code_i64,
+                state.last_remote_version_name,
+            ],
+        )
+        .map_err(db_err)?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -758,5 +833,31 @@ mod tests {
         assert!(remaining.contains(&"live-1".to_string()));
         assert!(remaining.contains(&"manual-1".to_string()));
         assert!(!remaining.contains(&"dead-1".to_string()));
+    }
+
+    #[test]
+    fn update_state_roundtrip() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        assert!(db.get_update_state().unwrap().is_none());
+
+        let initial = UpdateState {
+            current_version_code: 20,
+            current_version_name: "1.3.4".to_string(),
+            last_check_unix: 1_735_000_000,
+            last_remote_version_code: Some(21),
+            last_remote_version_name: Some("1.4.0".to_string()),
+        };
+        db.save_update_state(&initial).unwrap();
+        assert_eq!(db.get_update_state().unwrap(), Some(initial));
+
+        let updated = UpdateState {
+            current_version_code: 21,
+            current_version_name: "1.4.0".to_string(),
+            last_check_unix: 1_735_003_600,
+            last_remote_version_code: None,
+            last_remote_version_name: None,
+        };
+        db.save_update_state(&updated).unwrap();
+        assert_eq!(db.get_update_state().unwrap(), Some(updated));
     }
 }

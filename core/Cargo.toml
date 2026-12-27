@@ -10,8 +10,9 @@ name = "blueguard_core"
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "gzip", "stream"] }
+futures-util = "0.3"
 boringtun = "0.7"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rand = "0.8"

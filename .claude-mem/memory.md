@@ -37,6 +37,13 @@
 - Zero secrets/PATs committed (`.github/mcp-github.json` uses `<YOUR_GITHUB_PAT>`).
 - Zero `.unwrap()` / `.expect()` in prod Rust; JNI wrapped in `std::panic::catch_unwind`.
 
+## Auto-Updater (Cloudflare R2)
+- Manifest URL: `BLUEGUARD_VERSION_JSON_URL` (default `https://pub-blueguard.r2.dev/version.json`), served with `no-cache, no-store, must-revalidate` and Cloudflare Cache Rule bypass for `/version.json`.
+- Versioned immutable objects: `releases/v<name>/blueguard-vpn-v<name>-arm64-v8a.apk` and `releases/v<name>/blueguard-vpn-v<name>-win-x64.exe` (`Cache-Control: public, max-age=31536000, immutable`).
+- Release scripts: `scripts/publish_r2.ps1` (PS 5.1+, UTF-8 no BOM) and `scripts/publish_r2.sh` (Bash, LF, `jq` or `python3`), uploading binaries before `version.json`.
+- Setup guide: `docs/R2_UPDATER_SETUP.md`.
+- Core streams via `reqwest` (`rustls-tls`, zero OpenSSL), verifies constant-time SHA-256 before atomic rename.
+
 ## Local Environment Notes
 - Node `v26.15.0` available locally (`scripts/verify_live_feeds.mjs`, `desktop/scripts/dev_server.mjs`).
 - `rustc`/`cargo`, `python`, `java`/`gradle`/Android SDK, `graphify` CLI not installed locally; CI workflows run full checks on GitHub Actions.

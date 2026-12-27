@@ -1,6 +1,8 @@
 package org.blueguard.vpn.ui
 
+import android.content.Context
 import android.os.Debug
+import androidx.annotation.Keep
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
@@ -15,17 +17,39 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import org.blueguard.vpn.BuildConfig
 import org.blueguard.vpn.core.AppSettings
+import org.blueguard.vpn.core.AppUpdater
 import org.blueguard.vpn.core.BlueGuardJson
 import org.blueguard.vpn.core.DnsProtocol
+import org.blueguard.vpn.core.InstallOutcome
 import org.blueguard.vpn.core.NativeBridge
 import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.ServerNode
 import org.blueguard.vpn.core.TunnelSnapshot
 import org.blueguard.vpn.core.TunnelStatus
+import org.blueguard.vpn.core.UpdateCheckResult
+import org.blueguard.vpn.core.UpdateDownloadResult
+import org.blueguard.vpn.core.UpdateProgressCallback
+import org.blueguard.vpn.core.UpdateState
+import org.blueguard.vpn.core.VersionManifest
 import org.blueguard.vpn.core.extractNativeError
 import org.blueguard.vpn.vpn.VpnDiagnostics
 import org.blueguard.vpn.vpn.VpnRuntimeState
+import java.io.File
+
+data class UpdateUiState(
+    val isChecking: Boolean = false,
+    val isDownloading: Boolean = false,
+    val downloadProgress: Int = 0,
+    val availableManifest: VersionManifest? = null,
+    val downloadedApkPath: String? = null,
+    val lastCheckUnix: Long = 0L,
+    val upToDateMessage: String? = null,
+    val errorMessage: String? = null,
+    val bannerDismissed: Boolean = false,
+    val awaitingInstallPermission: Boolean = false
+)
 
 data class VpnUiState(
     val engineReady: Boolean = false,
@@ -42,7 +66,8 @@ data class VpnUiState(
     val isBusyAction: Boolean = false,
     val exportedLogs: String? = null,
     val infoMessage: String? = null,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val updateState: UpdateUiState = UpdateUiState()
 ) {
     val selectedServer: ServerNode?
         get() = servers.firstOrNull { it.id == selectedServerId }
@@ -144,6 +169,17 @@ class VpnViewModel : ViewModel() {
                 val initialSnapshot = withContext(Dispatchers.IO) {
                     fetchSnapshotInternal()
                 }
+                val persistedUpdateState = withContext(Dispatchers.IO) {
+                    try {
+                        NativeBridge.recordInstalledVersion(
+                            BuildConfig.VERSION_CODE,
+                            BuildConfig.VERSION_NAME
+                        )
+                    } catch (_: Throwable) {
+                        // Best-effort version tracking.
+                    }
+                    fetchUpdateStateInternal()
+                }
                 _uiState.update { current ->
                     val fallbackId = loadedServers.firstOrNull()?.id
                     val filtered = filterServersInMemory(
@@ -156,8 +192,17 @@ class VpnViewModel : ViewModel() {
                         allServersSnapshot = loadedServers,
                         servers = filtered,
                         selectedServerId = current.selectedServerId ?: fallbackId,
-                        snapshot = initialSnapshot ?: current.snapshot
+                        snapshot = initialSnapshot ?: current.snapshot,
+                        updateState = current.updateState.copy(
+                            lastCheckUnix = persistedUpdateState?.lastCheckUnix
+                                ?: current.updateState.lastCheckUnix
+                        )
                     )
+                }
+                val nowUnix = System.currentTimeMillis() / 1000L
+                val lastCheck = persistedUpdateState?.lastCheckUnix ?: 0L
+                if (lastCheck <= 0L || (nowUnix - lastCheck) > AppUpdater.AUTO_CHECK_INTERVAL_SECS) {
+                    checkForUpdates(manual = false)
                 }
             } catch (ce: CancellationException) {
                 throw ce
@@ -652,6 +697,357 @@ class VpnViewModel : ViewModel() {
 
     fun clearInfo() {
         _uiState.update { it.copy(infoMessage = null) }
+    }
+
+    fun cleanStaleUpdates(context: Context) {
+        val appContext = context.applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            AppUpdater.cleanStaleFiles(appContext)
+        }
+    }
+
+    private fun fetchUpdateStateInternal(): UpdateState? {
+        return try {
+            val raw = NativeBridge.getUpdateStateJson().trim()
+            if (raw.isEmpty() || raw == "null" || extractNativeError(raw) != null) {
+                null
+            } else {
+                BlueGuardJson.decodeFromString<UpdateState>(raw)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean) {
+        val currentState = _uiState.value
+        if (!currentState.engineReady ||
+            currentState.updateState.isChecking ||
+            currentState.updateState.isDownloading
+        ) {
+            return
+        }
+
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    isChecking = true,
+                    errorMessage = null,
+                    upToDateMessage = if (manual) null else current.updateState.upToDateMessage
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val (result, persisted) = withContext(Dispatchers.IO) {
+                    val raw = NativeBridge.checkForUpdateJson(
+                        BuildConfig.VERSION_CODE,
+                        BuildConfig.VERSION_NAME,
+                        BuildConfig.VERSION_JSON_URL
+                    )
+                    val parsed = if (raw.isBlank()) {
+                        UpdateCheckResult(error = "Пустой ответ при проверке обновлений.")
+                    } else {
+                        try {
+                            BlueGuardJson.decodeFromString<UpdateCheckResult>(raw)
+                        } catch (_: Throwable) {
+                            UpdateCheckResult(
+                                error = extractNativeError(raw)
+                                    ?: "Не удалось разобрать ответ сервера обновлений."
+                            )
+                        }
+                    }
+                    parsed to fetchUpdateStateInternal()
+                }
+
+                val updatedLastCheck = persisted?.lastCheckUnix?.takeIf { it > 0L }
+                    ?: (System.currentTimeMillis() / 1000L)
+
+                _uiState.update { current ->
+                    val prev = current.updateState
+                    when {
+                        !result.error.isNullOrBlank() -> current.copy(
+                            updateState = prev.copy(
+                                isChecking = false,
+                                lastCheckUnix = updatedLastCheck,
+                                errorMessage = if (manual) result.error else prev.errorMessage,
+                                upToDateMessage = null
+                            )
+                        )
+
+                        result.available && result.manifest != null -> {
+                            val manifest = result.manifest
+                            if (manifest.android == null) {
+                                current.copy(
+                                    updateState = prev.copy(
+                                        isChecking = false,
+                                        lastCheckUnix = updatedLastCheck,
+                                        availableManifest = null,
+                                        downloadedApkPath = null,
+                                        errorMessage = null,
+                                        upToDateMessage = if (manual) {
+                                            "Вышла версия v${manifest.versionName}, APK для Android ещё готовится."
+                                        } else {
+                                            null
+                                        }
+                                    )
+                                )
+                            } else {
+                                val sameVersion = prev.availableManifest?.versionCode == manifest.versionCode
+                                val keptPath = if (sameVersion) {
+                                    prev.downloadedApkPath?.takeIf { File(it).exists() }
+                                } else {
+                                    null
+                                }
+                                current.copy(
+                                    updateState = prev.copy(
+                                        isChecking = false,
+                                        lastCheckUnix = updatedLastCheck,
+                                        availableManifest = manifest,
+                                        downloadedApkPath = keptPath,
+                                        bannerDismissed = if (manual) false else prev.bannerDismissed,
+                                        errorMessage = null,
+                                        upToDateMessage = null
+                                    )
+                                )
+                            }
+                        }
+
+                        else -> current.copy(
+                            updateState = prev.copy(
+                                isChecking = false,
+                                lastCheckUnix = updatedLastCheck,
+                                availableManifest = null,
+                                downloadedApkPath = null,
+                                bannerDismissed = false,
+                                errorMessage = null,
+                                upToDateMessage = if (manual) "У вас актуальная версия" else null
+                            )
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            isChecking = false,
+                            errorMessage = if (manual) {
+                                "Не удалось проверить обновления: ${t.message ?: "ошибка сети"}"
+                            } else {
+                                current.updateState.errorMessage
+                            }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate(context: Context) {
+        val currentState = _uiState.value
+        val manifest = currentState.updateState.availableManifest ?: return
+        val asset = manifest.android
+        if (asset == null) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(
+                        errorMessage = "Для этой версии отсутствует APK для Android."
+                    )
+                )
+            }
+            return
+        }
+        if (!currentState.engineReady || currentState.updateState.isDownloading) return
+
+        val appContext = context.applicationContext
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(
+                    isDownloading = true,
+                    downloadProgress = 0,
+                    downloadedApkPath = null,
+                    bannerDismissed = false,
+                    errorMessage = null,
+                    upToDateMessage = null,
+                    awaitingInstallPermission = false
+                )
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val destDir = withContext(Dispatchers.IO) {
+                    AppUpdater.updatesDir(appContext).absolutePath
+                }
+                val filename = AppUpdater.apkFilename(manifest.versionName)
+                val callback = object : UpdateProgressCallback {
+                    @Keep
+                    override fun onProgress(percent: Int) {
+                        val clamped = percent.coerceIn(0, 100)
+                        _uiState.update { current ->
+                            if (current.updateState.downloadProgress == clamped) {
+                                current
+                            } else {
+                                current.copy(
+                                    updateState = current.updateState.copy(
+                                        downloadProgress = clamped
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+
+                val result = withContext(Dispatchers.IO) {
+                    val raw = NativeBridge.downloadUpdateWithProgress(
+                        assetUrl = asset.url,
+                        expectedSha256 = asset.sha256,
+                        destDir = destDir,
+                        filename = filename,
+                        callback = callback
+                    )
+                    if (raw.isBlank()) {
+                        UpdateDownloadResult(error = "Пустой ответ при загрузке обновления.")
+                    } else {
+                        try {
+                            BlueGuardJson.decodeFromString<UpdateDownloadResult>(raw)
+                        } catch (_: Throwable) {
+                            UpdateDownloadResult(
+                                error = extractNativeError(raw)
+                                    ?: "Ошибка обработки результата загрузки."
+                            )
+                        }
+                    }
+                }
+
+                val downloadedPath = result.path
+                if (!result.error.isNullOrBlank() || downloadedPath.isNullOrBlank()) {
+                    _uiState.update { current ->
+                        current.copy(
+                            updateState = current.updateState.copy(
+                                isDownloading = false,
+                                errorMessage = result.error ?: "Не удалось скачать обновление."
+                            )
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            isDownloading = false,
+                            downloadProgress = 100,
+                            downloadedApkPath = downloadedPath,
+                            errorMessage = null
+                        )
+                    )
+                }
+
+                installApkInternal(appContext, File(downloadedPath))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            isDownloading = false,
+                            errorMessage = "Сбой загрузки: ${t.message ?: "ошибка сети"}"
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun installDownloadedUpdate(context: Context) {
+        val path = _uiState.value.updateState.downloadedApkPath ?: return
+        val file = File(path)
+        if (!file.exists() || !file.isFile || file.length() <= 0L) {
+            _uiState.update { current ->
+                current.copy(
+                    updateState = current.updateState.copy(
+                        downloadedApkPath = null,
+                        errorMessage = "Файл APK был удалён системой. Нажмите «Обновить» ещё раз."
+                    )
+                )
+            }
+            return
+        }
+        installApkInternal(context.applicationContext, file)
+    }
+
+    fun onResumeCheckInstallPermission(context: Context) {
+        val update = _uiState.value.updateState
+        if (!update.awaitingInstallPermission) return
+        val path = update.downloadedApkPath ?: return
+        val appContext = context.applicationContext
+        if (AppUpdater.canRequestPackageInstalls(appContext)) {
+            val file = File(path)
+            if (file.exists() && file.isFile && file.length() > 0L) {
+                installApkInternal(appContext, file)
+            } else {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            awaitingInstallPermission = false,
+                            downloadedApkPath = null,
+                            errorMessage = "Файл APK не найден. Повторите загрузку обновления."
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun installApkInternal(appContext: Context, apkFile: File) {
+        when (val outcome = AppUpdater.installApk(appContext, apkFile)) {
+            InstallOutcome.Launched -> {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            awaitingInstallPermission = false,
+                            errorMessage = null,
+                            upToDateMessage = "Запущен установщик обновления"
+                        )
+                    )
+                }
+            }
+
+            InstallOutcome.NeedsPermission -> {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            awaitingInstallPermission = true,
+                            errorMessage = null,
+                            upToDateMessage = "Разрешите установку из неизвестных источников и вернитесь в приложение."
+                        )
+                    )
+                }
+            }
+
+            is InstallOutcome.Failed -> {
+                _uiState.update { current ->
+                    current.copy(
+                        updateState = current.updateState.copy(
+                            awaitingInstallPermission = false,
+                            errorMessage = outcome.message
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _uiState.update { current ->
+            current.copy(
+                updateState = current.updateState.copy(bannerDismissed = true)
+            )
+        }
     }
 
     private fun parseCommaOrLines(raw: String): List<String> {

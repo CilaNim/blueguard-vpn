@@ -1,6 +1,6 @@
 {
   "project": "blueguard-vpn",
-  "updated_at": "2026-12-26",
+  "updated_at": "2026-12-27",
   "ram_budgets_mb": {
     "desktop_active": { "min": 25, "max": 38 },
     "desktop_tray": { "min": 12, "max": 18 },
@@ -94,6 +94,12 @@
       "title": "Offline CI log compression via headroom-ai",
       "status": "accepted",
       "rationale": "HEADROOM_OFFLINE=1 prevents telemetry/downloads and reports exact tokens_before/tokens_after/tokens_saved while preserving ERROR/FATAL/PANIC lines."
+    },
+    {
+      "id": "ADR-009",
+      "title": "Cloudflare R2 auto-updater with SHA-256 streaming verification",
+      "status": "accepted",
+      "rationale": "Versioned immutable APK/EXE objects under releases/v<name>/ plus uncached version.json on R2; zero-OpenSSL rustls streaming download verifies lowercase SHA-256 before atomic rename/install."
     }
   ],
   "active_skills": [
