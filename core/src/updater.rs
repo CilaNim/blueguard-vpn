@@ -103,7 +103,9 @@ fn validate_url(raw: &str, allow_loopback_http: bool) -> Result<Url, UpdateError
         .map_err(|err| UpdateError::InvalidUrl(format!("failed to parse url: {err}")))?;
 
     if parsed.host_str().is_none() {
-        return Err(UpdateError::InvalidUrl("url must contain a host".to_string()));
+        return Err(UpdateError::InvalidUrl(
+            "url must contain a host".to_string(),
+        ));
     }
 
     match parsed.scheme() {
@@ -366,9 +368,14 @@ where
     let mut last_pct: u8 = 0;
     progress_cb(0);
 
-    let stream_result =
-        stream_response_to_file(response, &mut file, total_len, &mut last_pct, &mut progress_cb)
-            .await;
+    let stream_result = stream_response_to_file(
+        response,
+        &mut file,
+        total_len,
+        &mut last_pct,
+        &mut progress_cb,
+    )
+    .await;
 
     // Close the file handle before removing or renaming (required on Windows).
     drop(file);
@@ -562,9 +569,11 @@ mod tests {
         let payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
         let expected_sha = hex::encode(Sha256::digest(&payload)).to_ascii_uppercase();
 
-        let (base_url, server) =
-            spawn_http_server(vec![("application/octet-stream".to_string(), payload.clone())])
-                .await;
+        let (base_url, server) = spawn_http_server(vec![(
+            "application/octet-stream".to_string(),
+            payload.clone(),
+        )])
+        .await;
 
         let dir = unique_temp_dir("blueguard_upd_ok");
         let asset = PlatformAsset {
@@ -637,7 +646,14 @@ mod tests {
             url: "https://pub-blueguard.r2.dev/BlueGuard.bin".to_string(),
             sha256: "a".repeat(64),
         };
-        for bad_name in ["", ".", "..", "../evil.apk", "sub/file.apk", "sub\\file.exe"] {
+        for bad_name in [
+            "",
+            ".",
+            "..",
+            "../evil.apk",
+            "sub/file.apk",
+            "sub\\file.exe",
+        ] {
             assert!(matches!(
                 download_and_verify_inner(&https_asset, &dir, bad_name, true, |_| {}).await,
                 Err(UpdateError::InvalidUrl(_))
