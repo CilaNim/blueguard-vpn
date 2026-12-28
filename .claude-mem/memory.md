@@ -20,7 +20,13 @@
 - Desktop active window: `25–38 MB`
 - Desktop tray idle: `12–18 MB`
 - Android active service + UI: `35–55 MB`
-- iOS `PacketTunnelExtension`: `< 50 MB` (`current_thread` Tokio runtime)
+- iOS `PacketTunnelExtension`: `< 50 MB` limit (`< 30 MB` target, `current_thread` Tokio runtime)
+
+## Instagram & Meta CDN Optimization (ADR-011)
+- Defaults: `instagram_optimization = true` (MTU 1280, TCP MSS 1240 in core, Reels/Stories/Meta CDN), `instagram_direct_bypass = false`.
+- Direct bypass preset (`instagram.com`, `cdninstagram.com`, `fbcdn.net`): Desktop syncs `split_excluded_domains`; iOS syncs `bg_instagram_direct` / `bg_instagram_opt` via App Group and merges Meta domains into bounded IPv4 `excludedRoutes` (`maxDomainLookups = 8`).
+- UI (strict blue-and-white): pinned `Оптимальный (WARP / Медиа)` card on Servers/Countries screen, `Медиа` badge (`#DBEAFE` bg, `#1D4ED8` text) when `media_ready == true`, sorting `is_favorite -> media_ready -> ping_ms -> country_code`.
+- `ServerProfile` / `TunnelSettings` use `decodeIfPresent` defaults in Swift so persisted profiles/settings remain backward-compatible.
 
 ## Reconnect Policy & Unified Artifacts (ADR-010)
 - Auto-reconnect policy: `3s` reconnect backoff on tunnel drop.

@@ -383,14 +383,15 @@ class BlueGuardVpnService : VpnService() {
             VpnDiagnostics.log(
                 this,
                 "START",
-                "node=${node.name} (${node.protocol.wireName} ${node.host}:${node.port}) bootstrapDns=$bootstrapDnsIp directDns=$directDnsFallback autoDirect=$autoDirectDnsForSession mtu=$TUN_MTU"
+                "node=${node.name} (${node.protocol.wireName} ${node.host}:${node.port}) bootstrapDns=$bootstrapDnsIp directDns=$directDnsFallback autoDirect=$autoDirectDnsForSession igOpt=${settings.instagramOptimization} igBypass=${settings.instagramDirectBypass} mtu=$TUN_MTU"
             )
             val singBoxConfigJson = try {
                 SingBoxConfigBuilder.buildSingBoxConfig(
-                    node,
-                    settings,
-                    bootstrapDnsIp,
-                    directDnsFallback
+                    node = node,
+                    settings = settings,
+                    bootstrapDnsIp = bootstrapDnsIp,
+                    directDnsFallback = directDnsFallback,
+                    instagramOptimization = settings.instagramOptimization
                 )
             } catch (iae: IllegalArgumentException) {
                 val msg = iae.message ?: "Неверная конфигурация сервера"
@@ -591,10 +592,13 @@ class BlueGuardVpnService : VpnService() {
         } catch (_: PackageManager.NameNotFoundException) {
         }
 
-        // Exclude user split-tunnel apps and selected banking/payment/bonus apps (deduplicated).
+        // Exclude user split-tunnel apps, optional direct Instagram bypass, and selected banking/payment/bonus apps (deduplicated).
         val excludedApps = linkedSetOf<String>()
         if (settings.splitTunneling) {
             excludedApps.addAll(settings.splitExcludedApps)
+        }
+        if (settings.instagramDirectBypass) {
+            excludedApps.add(INSTAGRAM_PACKAGE_NAME)
         }
         excludedApps.addAll(PaymentApps.getSelectedBypassApps(this))
         applySplitTunneling(builder, excludedApps.toList())
@@ -1374,6 +1378,7 @@ class BlueGuardVpnService : VpnService() {
         private const val REQ_OPEN_APP = 10
         private const val REQ_DISCONNECT = 11
         private const val TUN_MTU = 1280
+        private const val INSTAGRAM_PACKAGE_NAME = "com.instagram.android"
         private const val TUN_IPV4_ADDR = "10.8.0.2"
         private const val TUN_IPV4_PREFIX = 24
         private const val TUN_IPV6_ULA_ADDR = "fd00:4247::2"

@@ -26,6 +26,7 @@ url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 sha2 = "0.10"
 hex = "0.4"
+zeroize = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 wintun = "0.5"

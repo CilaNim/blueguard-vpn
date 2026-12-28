@@ -16,6 +16,13 @@ enum AppGroupConstants {
     static let dnsServerIPKey = "bg_dns_server_ip"
     static let splitEnabledKey = "bg_split_enabled"
     static let excludedRoutesCSVKey = "bg_excluded_routes_csv"
+    static let instagramOptimizationKey = "bg_instagram_opt"
+    static let instagramDirectBypassKey = "bg_instagram_direct"
+    static let instagramBypassDomains: [String] = [
+        "instagram.com",
+        "cdninstagram.com",
+        "fbcdn.net"
+    ]
 
     // App-only persistence stored in the shared group container.
     static let savedServersKey = "bg_app_servers_v1"
@@ -172,8 +179,72 @@ struct ServerProfile: Identifiable, Codable, Equatable, Sendable {
     var protocolKind: ProtocolKind
     var pingMs: Int?
     var isFavorite: Bool
+    var mediaReady: Bool = false
     var rawConfig: String
     var importedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case countryCode
+        case countryName
+        case city
+        case host
+        case port
+        case protocolKind
+        case pingMs
+        case isFavorite
+        case mediaReady
+        case rawConfig
+        case importedAt
+    }
+
+    init(
+        id: UUID,
+        name: String,
+        countryCode: String,
+        countryName: String,
+        city: String,
+        host: String,
+        port: Int,
+        protocolKind: ProtocolKind,
+        pingMs: Int? = nil,
+        isFavorite: Bool = false,
+        mediaReady: Bool = false,
+        rawConfig: String,
+        importedAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.countryCode = countryCode
+        self.countryName = countryName
+        self.city = city
+        self.host = host
+        self.port = port
+        self.protocolKind = protocolKind
+        self.pingMs = pingMs
+        self.isFavorite = isFavorite
+        self.mediaReady = mediaReady
+        self.rawConfig = rawConfig
+        self.importedAt = importedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        countryCode = try container.decode(String.self, forKey: .countryCode)
+        countryName = try container.decode(String.self, forKey: .countryName)
+        city = try container.decode(String.self, forKey: .city)
+        host = try container.decode(String.self, forKey: .host)
+        port = try container.decode(Int.self, forKey: .port)
+        protocolKind = try container.decode(ProtocolKind.self, forKey: .protocolKind)
+        pingMs = try container.decodeIfPresent(Int.self, forKey: .pingMs)
+        isFavorite = try container.decodeIfPresent(Bool.self, forKey: .isFavorite) ?? false
+        mediaReady = try container.decodeIfPresent(Bool.self, forKey: .mediaReady) ?? false
+        rawConfig = try container.decode(String.self, forKey: .rawConfig)
+        importedAt = try container.decodeIfPresent(Date.self, forKey: .importedAt) ?? Date()
+    }
 
     var endpointDisplay: String {
         if host.contains(":") && !host.hasPrefix("[") {
@@ -332,6 +403,48 @@ struct TunnelSettings: Codable, Equatable, Sendable {
     var dnsPreset: DnsPreset = .cloudflare
     var splitTunnelingEnabled: Bool = false
     var excludedRoutesCSV: String = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+    var instagramOptimization: Bool = true
+    var instagramDirectBypass: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case killSwitch
+        case dnsMode
+        case dnsPreset
+        case splitTunnelingEnabled
+        case excludedRoutesCSV
+        case instagramOptimization
+        case instagramDirectBypass
+    }
+
+    init(
+        killSwitch: Bool = true,
+        dnsMode: DnsMode = .doh,
+        dnsPreset: DnsPreset = .cloudflare,
+        splitTunnelingEnabled: Bool = false,
+        excludedRoutesCSV: String = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16",
+        instagramOptimization: Bool = true,
+        instagramDirectBypass: Bool = false
+    ) {
+        self.killSwitch = killSwitch
+        self.dnsMode = dnsMode
+        self.dnsPreset = dnsPreset
+        self.splitTunnelingEnabled = splitTunnelingEnabled
+        self.excludedRoutesCSV = excludedRoutesCSV
+        self.instagramOptimization = instagramOptimization
+        self.instagramDirectBypass = instagramDirectBypass
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        killSwitch = try container.decodeIfPresent(Bool.self, forKey: .killSwitch) ?? true
+        dnsMode = try container.decodeIfPresent(DnsMode.self, forKey: .dnsMode) ?? .doh
+        dnsPreset = try container.decodeIfPresent(DnsPreset.self, forKey: .dnsPreset) ?? .cloudflare
+        splitTunnelingEnabled = try container.decodeIfPresent(Bool.self, forKey: .splitTunnelingEnabled) ?? false
+        excludedRoutesCSV = try container.decodeIfPresent(String.self, forKey: .excludedRoutesCSV)
+            ?? "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+        instagramOptimization = try container.decodeIfPresent(Bool.self, forKey: .instagramOptimization) ?? true
+        instagramDirectBypass = try container.decodeIfPresent(Bool.self, forKey: .instagramDirectBypass) ?? false
+    }
 }
 
 struct PlatformAsset: Codable, Equatable, Sendable {

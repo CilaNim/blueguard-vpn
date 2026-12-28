@@ -328,6 +328,7 @@ class VpnViewModel : ViewModel() {
             }
             .sortedWith(
                 compareByDescending<ServerNode> { it.isFavorite }
+                    .thenByDescending { it.mediaReady }
                     .thenBy { it.pingMs ?: Int.MAX_VALUE }
                     .thenBy { it.countryName }
             )
@@ -616,6 +617,47 @@ class VpnViewModel : ViewModel() {
             )
         }
         _uiState.update { it.copy(infoMessage = "Список исключений обновлён") }
+    }
+
+    fun setInstagramOptimization(enabled: Boolean, context: Context? = null) {
+        updateSettingsAndReload(context) { it.copy(instagramOptimization = enabled) }
+    }
+
+    fun setInstagramDirectBypass(enabled: Boolean, context: Context? = null) {
+        updateSettingsAndReload(context) { it.copy(instagramDirectBypass = enabled) }
+    }
+
+    private fun updateSettingsAndReload(
+        context: Context?,
+        transform: (AppSettings) -> AppSettings
+    ) {
+        val appContext = context?.applicationContext
+        val next = transform(_uiState.value.settings)
+        _uiState.update { it.copy(settings = next, errorMessage = null) }
+        if (!_uiState.value.engineReady) return
+        viewModelScope.launch {
+            try {
+                val json = BlueGuardJson.encodeToString(next)
+                val saved = withContext(Dispatchers.IO) {
+                    NativeBridge.saveSettingsJson(json)
+                }
+                if (saved) {
+                    if (appContext != null) {
+                        reloadActiveSplitTunnel(appContext)
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(errorMessage = "Не удалось сохранить настройки.")
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _uiState.update {
+                    it.copy(errorMessage = "Ошибка сохранения настроек: ${t.message ?: "сбой"}")
+                }
+            }
+        }
     }
 
     fun reloadActiveSplitTunnel(context: Context) {

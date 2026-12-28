@@ -44,7 +44,9 @@
     "dns_primary": "https://1.1.1.1/dns-query",
     "dns_secondary": "https://dns.quad9.net/dns-query",
     "split_tunneling": false,
-    "preferred_protocol": "WG"
+    "preferred_protocol": "WG",
+    "instagram_optimization": true,
+    "instagram_direct_bypass": false
   },
   "decisions": [
     {
@@ -106,6 +108,12 @@
       "title": "iOS PacketTunnelExtension memory budget, 3s reconnect policy, and unified BlueGuardVPN artifact naming",
       "status": "accepted",
       "rationale": "iOS uses Tokio current_thread runtime to stay under the 50 MB NEPacketTunnelProvider limit, enforces a 3s reconnect policy on tunnel drop, and unifies all release artifacts and desktop binary names as BlueGuardVPN (.apk, .exe, unsigned arm64 .ipa via XcodeGen) with R2 Content-Disposition headers and optional version.json ios field (object or null)."
+    },
+    {
+      "id": "ADR-011",
+      "title": "Instagram/Meta CDN optimization, direct bypass preset, and WARP media UI",
+      "status": "accepted",
+      "rationale": "Adds instagram_optimization (default ON) and instagram_direct_bypass (default OFF, auto-managing instagram.com, cdninstagram.com, fbcdn.net in split exclusions / iOS bounded excludedRoutes), pinned 'Оптимальный (WARP / Медиа)' card, media_ready sorting priority, and blue-and-white 'Медиа' badge (#DBEAFE/#1D4ED8) across Desktop and iOS while preserving CSP and iOS <30 MB extension budget."
     }
   ],
   "active_skills": [

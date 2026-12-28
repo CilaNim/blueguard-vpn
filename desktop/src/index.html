@@ -168,6 +168,22 @@
           <div class="banner" id="countries-notice" role="status" hidden></div>
         </div>
 
+        <button type="button" class="optimal-warp-card" id="optimal-warp-card" aria-label="Оптимальный (WARP / Медиа)">
+          <span class="iso-badge optimal-iso-badge" aria-hidden="true">WM</span>
+          <span class="server-card-meta">
+            <span class="server-card-country-row">
+              <span class="server-card-country">Оптимальный (WARP / Медиа)</span>
+              <span class="media-badge">Медиа</span>
+            </span>
+            <span class="server-card-sub" id="optimal-warp-sub">Подбирает лучший WARP или медиа-сервер</span>
+          </span>
+          <span class="server-card-right">
+            <svg viewBox="0 0 24 24" class="icon icon-sm chevron-icon" aria-hidden="true">
+              <path d="M9 6l6 6-6 6"></path>
+            </svg>
+          </span>
+        </button>
+
         <div class="server-list" id="server-list" role="list"></div>
       </section>
 
@@ -203,6 +219,26 @@
                 <span class="setting-desc">Запрещать прямой IPv6-трафик мимо VPN</span>
               </div>
               <button type="button" class="switch is-on" role="switch" aria-checked="true" id="toggle-ipv6" aria-label="Блокировка IPv6-утечек">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Оптимизация для Instagram и медиа</span>
+                <span class="setting-desc">Ускоряет Reels, Stories и Meta CDN (MTU 1280, TCP MSS)</span>
+              </div>
+              <button type="button" class="switch is-on" role="switch" aria-checked="true" id="toggle-instagram-opt" aria-label="Оптимизация для Instagram и медиа">
+                <span class="switch-thumb"></span>
+              </button>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-copy">
+                <span class="setting-label">Прямой доступ для Instagram (Без VPN)</span>
+                <span class="setting-desc">Исключает instagram.com, cdninstagram.com и fbcdn.net</span>
+              </div>
+              <button type="button" class="switch" role="switch" aria-checked="false" id="toggle-instagram-direct" aria-label="Прямой доступ для Instagram (Без VPN)">
                 <span class="switch-thumb"></span>
               </button>
             </div>

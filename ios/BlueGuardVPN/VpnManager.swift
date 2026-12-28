@@ -31,6 +31,13 @@ final class VpnManager: ObservableObject {
         return servers.first(where: { $0.id == selectedServerID }) ?? servers.first
     }
 
+    var optimalMediaServer: ServerProfile? {
+        servers.first(where: { $0.name.localizedCaseInsensitiveContains("warp") && $0.mediaReady })
+            ?? servers.first(where: { $0.name.localizedCaseInsensitiveContains("warp") })
+            ?? servers.first(where: { $0.mediaReady })
+            ?? servers.first
+    }
+
     var currentVersionName: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.4"
     }
@@ -152,6 +159,13 @@ final class VpnManager: ObservableObject {
         if let server = servers.first(where: { $0.id == id }), server.protocolKind == .wg {
             writeActiveTunnelPayload(server: server)
         }
+    }
+
+    @discardableResult
+    func selectOptimalMediaServer() -> ServerProfile? {
+        guard let server = optimalMediaServer else { return nil }
+        selectServer(id: server.id)
+        return server
     }
 
     func toggleFavorite(id: UUID) {
@@ -348,14 +362,41 @@ final class VpnManager: ObservableObject {
 
     private func writeActiveTunnelPayload(server: ServerProfile) {
         guard let defaults else { return }
+        let effectiveExcludedCSV = Self.mergingInstagramDomains(
+            into: settings.excludedRoutesCSV,
+            enabled: settings.instagramDirectBypass
+        )
         defaults.set(server.rawConfig, forKey: AppGroupConstants.activeWgConfigKey)
         defaults.set(server.name, forKey: AppGroupConstants.activeServerNameKey)
         defaults.set(server.endpointDisplay, forKey: AppGroupConstants.activeEndpointKey)
         defaults.set(settings.killSwitch, forKey: AppGroupConstants.killSwitchKey)
         defaults.set(settings.dnsMode.rawValue, forKey: AppGroupConstants.dnsModeKey)
         defaults.set(settings.dnsPreset.rawValue, forKey: AppGroupConstants.dnsServerIPKey)
-        defaults.set(settings.splitTunnelingEnabled, forKey: AppGroupConstants.splitEnabledKey)
-        defaults.set(settings.excludedRoutesCSV, forKey: AppGroupConstants.excludedRoutesCSVKey)
+        defaults.set(
+            settings.splitTunnelingEnabled || settings.instagramDirectBypass,
+            forKey: AppGroupConstants.splitEnabledKey
+        )
+        defaults.set(effectiveExcludedCSV, forKey: AppGroupConstants.excludedRoutesCSVKey)
+        defaults.set(settings.instagramOptimization, forKey: AppGroupConstants.instagramOptimizationKey)
+        defaults.set(settings.instagramDirectBypass, forKey: AppGroupConstants.instagramDirectBypassKey)
+    }
+
+    nonisolated static func mergingInstagramDomains(into csv: String, enabled: Bool) -> String {
+        var entries = csv
+            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" })
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard enabled else {
+            return entries.joined(separator: ", ")
+        }
+        var seen = Set(entries.map { $0.lowercased() })
+        for domain in AppGroupConstants.instagramBypassDomains {
+            let lowered = domain.lowercased()
+            if seen.insert(lowered).inserted {
+                entries.append(domain)
+            }
+        }
+        return entries.joined(separator: ", ")
     }
 
     private func ensureConfiguredManager(server: ServerProfile) async throws -> NETunnelProviderManager {
@@ -382,7 +423,9 @@ final class VpnManager: ObservableObject {
             "killSwitch": settings.killSwitch,
             "dnsMode": settings.dnsMode.rawValue,
             "dnsServer": settings.dnsPreset.rawValue,
-            "splitEnabled": settings.splitTunnelingEnabled
+            "splitEnabled": settings.splitTunnelingEnabled || settings.instagramDirectBypass,
+            "instagramOptimization": settings.instagramOptimization,
+            "instagramDirectBypass": settings.instagramDirectBypass
         ]
         targetManager.protocolConfiguration = proto
         targetManager.localizedDescription = "BlueGuardVPN"

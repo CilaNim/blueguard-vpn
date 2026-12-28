@@ -3,18 +3,17 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
-use rand::rngs::OsRng;
 use reqwest::Client;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 use url::Url;
-use x25519_dalek::{PublicKey, StaticSecret};
 
+use crate::db::Database;
 use crate::models::{CoreError, ProtocolKind, ServerNode};
+pub use crate::warp::CLOUDFLARE_WARP_REG_URL;
+use crate::warp::{build_warp_server_node, register_free_warp};
 
 pub const VPNGATE_API_URL: &str = "https://www.vpngate.net/api/iphone/";
-pub const CLOUDFLARE_WARP_REG_URL: &str = "https://api.cloudflareclient.com/v0a2158/reg";
 
 /// Default public community raw feeds for VLESS and Shadowsocks configs.
 pub const DEFAULT_PROXY_FEEDS: &[&str] = &[
@@ -29,13 +28,14 @@ const MAX_VPNGATE_NODES: usize = 80;
 /// End-to-end sing-box 1.14.11 verified free public nodes (HTTP 204 tested)
 /// so first-run users immediately see fast, working EU/US servers.
 pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
-    let entries: &[(&str, &str, &str, &str, u32, &str)] = &[
+    let entries: &[(&str, &str, &str, &str, u32, bool, &str)] = &[
         (
             "US",
             "United States",
             "New York",
             "США · New York (VLESS)",
             132,
+            true,
             "vless://055a1ce8-2a16-4a0d-a2c2-22826c9b2413@47.253.226.114:443/?type=tcp&encryption=none&flow=xtls-rprx-vision&sni=www.cloudflare.com&fp=chrome&security=reality&pbk=Svl81isn16RPAFnjtmYw7A6TPnsEPLHuYYaJht65Rzc&sid=#United%20States%20New%20York",
         ),
         (
@@ -44,6 +44,7 @@ pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
             "Paris",
             "Франция · Paris",
             503,
+            true,
             "ss://MjAyMi1ibGFrZTMtY2hhY2hhMjAtcG9seTEzMDU6K1N3dXdzN212UjRwYkE2alhRTUQyak5QZzBBOXhYL096dSthSFlUTWR2Zz0@13.38.103.224:443#France%20Paris",
         ),
         (
@@ -52,12 +53,13 @@ pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
             "New York",
             "США · New York (SS)",
             786,
+            false,
             "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpRQ1hEeHVEbFRUTUQ3anRnSFVqSW9q@193.29.139.212:8080#United%20States%20New%20York%20SS",
         ),
     ];
 
     let mut nodes = Vec::with_capacity(entries.len());
-    for &(country_code, country_name, city, name, ping_ms, uri) in entries {
+    for &(country_code, country_name, city, name, ping_ms, media_ready, uri) in entries {
         let parsed = if uri.starts_with("vless://") {
             parse_vless_uri(uri, "public-bootstrap")
         } else {
@@ -69,6 +71,7 @@ pub fn default_bootstrap_nodes() -> Vec<ServerNode> {
             node.city = city.to_string();
             node.name = name.to_string();
             node.ping_ms = Some(ping_ms);
+            node.media_ready = media_ready;
             nodes.push(node);
         }
     }
@@ -117,6 +120,31 @@ impl NodeFetcher {
         self
     }
 
+    /// Aggregates public nodes from VPNGate, community proxy feeds, and Cloudflare WARP,
+    /// reusing a previously saved WARP profile from `db` before registering a new one.
+    pub async fn fetch_all_with_db(&self, db: &Database) -> Result<Vec<ServerNode>, CoreError> {
+        let cached_warp = db.load_warp_profile().ok().flatten();
+        let warp_fut = async {
+            if let Some(profile) = cached_warp {
+                Ok(build_warp_server_node(&profile))
+            } else {
+                let profile = register_free_warp(&self.client, &self.warp_reg_url).await?;
+                if let Err(err) = db.save_warp_profile(&profile) {
+                    warn!(target: "blueguard::fetcher", "failed to cache WARP profile: {err}");
+                }
+                Ok(build_warp_server_node(&profile))
+            }
+        };
+
+        let (vpngate_res, warp_res, feeds_res) = tokio::join!(
+            self.fetch_vpngate(),
+            warp_fut,
+            self.fetch_proxy_feeds(),
+        );
+
+        combine_fetch_results(warp_res, vpngate_res, feeds_res)
+    }
+
     /// Aggregates public nodes from VPNGate, community proxy feeds, and Cloudflare WARP.
     /// Individual source failures are logged and skipped so partial results still succeed.
     pub async fn fetch_all(&self) -> Result<Vec<ServerNode>, CoreError> {
@@ -126,44 +154,7 @@ impl NodeFetcher {
             self.fetch_proxy_feeds(),
         );
 
-        let mut combined = Vec::new();
-        let mut errors = Vec::new();
-
-        match warp_res {
-            Ok(node) => combined.push(node),
-            Err(err) => {
-                warn!(target: "blueguard::fetcher", "WARP registration failed: {err}");
-                errors.push(format!("WARP: {err}"));
-            }
-        }
-
-        match vpngate_res {
-            Ok(mut nodes) => combined.append(&mut nodes),
-            Err(err) => {
-                warn!(target: "blueguard::fetcher", "VPNGate fetch failed: {err}");
-                errors.push(format!("VPNGate: {err}"));
-            }
-        }
-
-        match feeds_res {
-            Ok(mut nodes) => combined.append(&mut nodes),
-            Err(err) => {
-                warn!(target: "blueguard::fetcher", "Proxy feeds fetch failed: {err}");
-                errors.push(format!("Feeds: {err}"));
-            }
-        }
-
-        dedup_nodes(&mut combined);
-
-        if combined.is_empty() {
-            return Err(CoreError::Network(if errors.is_empty() {
-                "no nodes returned from any public source".to_string()
-            } else {
-                errors.join("; ")
-            }));
-        }
-
-        Ok(combined)
+        combine_fetch_results(warp_res, vpngate_res, feeds_res)
     }
 
     pub async fn fetch_vpngate(&self) -> Result<Vec<ServerNode>, CoreError> {
@@ -228,117 +219,54 @@ impl NodeFetcher {
 
     /// Generates a fresh X25519 keypair and registers a WireGuard profile via Cloudflare WARP API.
     pub async fn fetch_cloudflare_warp(&self) -> Result<ServerNode, CoreError> {
-        let secret = StaticSecret::random_from_rng(OsRng);
-        let public = PublicKey::from(&secret);
-        let priv_b64 = general_purpose::STANDARD.encode(secret.to_bytes());
-        let pub_b64 = general_purpose::STANDARD.encode(public.as_bytes());
-
-        let payload = serde_json::json!({
-            "key": pub_b64,
-            "install_id": "",
-            "fcm_token": "",
-            "tos": Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-            "model": "PC",
-            "serial_number": "",
-            "locale": "en_US"
-        });
-
-        let resp: WarpRegResponse = self
-            .client
-            .post(&self.warp_reg_url)
-            .header("CF-Client-Version", "a-6.11-2223")
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| CoreError::Network(format!("WARP registration failed: {e}")))?
-            .error_for_status()
-            .map_err(|e| CoreError::Network(format!("WARP HTTP error: {e}")))?
-            .json()
-            .await
-            .map_err(|e| CoreError::Parse(format!("WARP JSON parse failed: {e}")))?;
-
-        build_warp_node(&priv_b64, &resp)
+        let profile = register_free_warp(&self.client, &self.warp_reg_url).await?;
+        Ok(build_warp_server_node(&profile))
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct WarpRegResponse {
-    config: WarpConfig,
-}
+fn combine_fetch_results(
+    warp_res: Result<ServerNode, CoreError>,
+    vpngate_res: Result<Vec<ServerNode>, CoreError>,
+    feeds_res: Result<Vec<ServerNode>, CoreError>,
+) -> Result<Vec<ServerNode>, CoreError> {
+    let mut combined = Vec::new();
+    let mut errors = Vec::new();
 
-#[derive(Debug, Deserialize)]
-struct WarpConfig {
-    peers: Vec<WarpPeer>,
-    interface: WarpInterface,
-}
-
-#[derive(Debug, Deserialize)]
-struct WarpPeer {
-    public_key: String,
-    endpoint: WarpEndpoint,
-}
-
-#[derive(Debug, Deserialize)]
-struct WarpEndpoint {
-    host: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct WarpInterface {
-    addresses: WarpAddresses,
-}
-
-#[derive(Debug, Deserialize)]
-struct WarpAddresses {
-    v4: String,
-    v6: Option<String>,
-}
-
-fn build_warp_node(private_key_b64: &str, resp: &WarpRegResponse) -> Result<ServerNode, CoreError> {
-    let peer = resp
-        .config
-        .peers
-        .first()
-        .ok_or_else(|| CoreError::Parse("WARP response missing peer".to_string()))?;
-
-    let (host, port) = split_host_port(&peer.endpoint.host).ok_or_else(|| {
-        CoreError::Parse(format!("invalid WARP endpoint: {}", peer.endpoint.host))
-    })?;
-
-    let mut addresses = vec![format!("{}/32", resp.config.interface.addresses.v4)];
-    if let Some(v6) = resp.config.interface.addresses.v6.as_deref() {
-        let trimmed = v6.trim();
-        if !trimmed.is_empty() {
-            addresses.push(format!("{trimmed}/128"));
+    match warp_res {
+        Ok(node) => combined.push(node),
+        Err(err) => {
+            warn!(target: "blueguard::fetcher", "WARP registration failed: {err}");
+            errors.push(format!("WARP: {err}"));
         }
     }
 
-    let raw_config = format!(
-        "[Interface]\nPrivateKey = {priv_key}\nAddress = {addr}\nDNS = 1.1.1.1, 9.9.9.9\nMTU = 1280\n\n[Peer]\nPublicKey = {peer_pub}\nEndpoint = {endpoint}\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n",
-        priv_key = private_key_b64,
-        addr = addresses.join(", "),
-        peer_pub = peer.public_key.trim(),
-        endpoint = format_endpoint(&host, port),
-    );
+    match feeds_res {
+        Ok(mut nodes) => combined.append(&mut nodes),
+        Err(err) => {
+            warn!(target: "blueguard::fetcher", "Proxy feeds fetch failed: {err}");
+            errors.push(format!("Feeds: {err}"));
+        }
+    }
 
-    Ok(ServerNode {
-        id: deterministic_id("WG", &host, port, "warp"),
-        name: "Cloudflare WARP".to_string(),
-        country_code: "US".to_string(),
-        country_name: "Global Anycast".to_string(),
-        city: "WARP Edge".to_string(),
-        host,
-        port,
-        protocol: ProtocolKind::WireGuard,
-        ping_ms: None,
-        speed_mbps: None,
-        load_pct: None,
-        is_favorite: false,
-        source: "cloudflare-warp".to_string(),
-        raw_config,
-        public_key: Some(peer.public_key.trim().to_string()),
-        last_checked_unix: Utc::now().timestamp(),
-    })
+    match vpngate_res {
+        Ok(mut nodes) => combined.append(&mut nodes),
+        Err(err) => {
+            warn!(target: "blueguard::fetcher", "VPNGate fetch failed: {err}");
+            errors.push(format!("VPNGate: {err}"));
+        }
+    }
+
+    dedup_nodes(&mut combined);
+
+    if combined.is_empty() {
+        return Err(CoreError::Network(if errors.is_empty() {
+            "no nodes returned from any public source".to_string()
+        } else {
+            errors.join("; ")
+        }));
+    }
+
+    Ok(combined)
 }
 
 /// Parses VPNGate CSV output from `https://www.vpngate.net/api/iphone/`.
@@ -421,6 +349,7 @@ pub fn parse_vpngate_csv(csv_body: &str, max_nodes: usize) -> Result<Vec<ServerN
             raw_config: ovpn_text,
             public_key: None,
             last_checked_unix: now,
+            media_ready: false,
         });
     }
 
@@ -428,15 +357,17 @@ pub fn parse_vpngate_csv(csv_body: &str, max_nodes: usize) -> Result<Vec<ServerN
     Ok(nodes)
 }
 
-/// Parses newline-separated `vless://` and `ss://` links, prioritizing EU/US regions.
+/// Parses newline-separated `vless://` and `ss://` links, prioritizing VLESS Reality
+/// and Shadowsocks 2022 nodes for specific countries ahead of plain/reserve relays.
 pub fn parse_proxy_feed_lines(text: &str, source: &str, max_nodes: usize) -> Vec<ServerNode> {
-    let mut prioritized = Vec::new();
+    let mut tier1_reality_ss2022 = Vec::new();
+    let mut tier2_eu_us = Vec::new();
     let mut others = Vec::new();
     let scan_limit = max_nodes.saturating_mul(6).max(300);
     let mut scanned = 0usize;
 
     for line in text.lines() {
-        if prioritized.len() >= max_nodes || scanned >= scan_limit {
+        if tier1_reality_ss2022.len() >= max_nodes || scanned >= scan_limit {
             break;
         }
         let trimmed = line.trim();
@@ -452,21 +383,42 @@ pub fn parse_proxy_feed_lines(text: &str, source: &str, max_nodes: usize) -> Vec
         };
         if let Some(node) = parsed {
             scanned += 1;
+            let is_reality = node.protocol == ProtocolKind::Vless
+                && node
+                    .raw_config
+                    .to_ascii_lowercase()
+                    .contains("security=reality");
+            let is_ss_2022 = node.protocol == ProtocolKind::Shadowsocks
+                && node.city.to_ascii_lowercase().starts_with("2022-blake3-");
             let is_eu_us = matches!(
                 node.country_code.as_str(),
                 "DE" | "NL" | "FR" | "GB" | "FI" | "SE" | "CH" | "PL" | "US" | "CA"
             );
-            if is_eu_us {
-                prioritized.push(node);
+
+            if is_reality || is_ss_2022 {
+                tier1_reality_ss2022.push(node);
+            } else if is_eu_us && tier2_eu_us.len() < max_nodes {
+                tier2_eu_us.push(node);
             } else if others.len() < max_nodes {
                 others.push(node);
             }
         }
     }
 
-    let remaining = max_nodes.saturating_sub(prioritized.len());
-    prioritized.extend(others.into_iter().take(remaining));
-    prioritized
+    // Prefer nodes with specific EU/US country codes within tier 1.
+    tier1_reality_ss2022.sort_by_key(|n| {
+        !matches!(
+            n.country_code.as_str(),
+            "DE" | "NL" | "FR" | "GB" | "FI" | "SE" | "CH" | "PL" | "US" | "CA"
+        )
+    });
+
+    let mut out = tier1_reality_ss2022;
+    let rem_t2 = max_nodes.saturating_sub(out.len());
+    out.extend(tier2_eu_us.into_iter().take(rem_t2));
+    let rem_other = max_nodes.saturating_sub(out.len());
+    out.extend(others.into_iter().take(rem_other));
+    out
 }
 
 /// Unified parser for user-imported configs: WireGuard `.conf`, OpenVPN `.ovpn`,
@@ -591,6 +543,7 @@ pub fn parse_wireguard_conf(conf: &str, source: &str) -> Result<ServerNode, Core
         raw_config: conf.trim().to_string(),
         public_key: Some(pub_key),
         last_checked_unix: Utc::now().timestamp(),
+        media_ready: false,
     })
 }
 
@@ -616,6 +569,7 @@ pub fn parse_openvpn_conf(conf: &str, source: &str) -> Result<ServerNode, CoreEr
         raw_config: conf.trim().to_string(),
         public_key: None,
         last_checked_unix: Utc::now().timestamp(),
+        media_ready: false,
     })
 }
 
@@ -675,6 +629,7 @@ pub fn parse_vless_uri(uri: &str, source: &str) -> Result<ServerNode, CoreError>
         raw_config: uri.trim().to_string(),
         public_key,
         last_checked_unix: Utc::now().timestamp(),
+        media_ready: false,
     })
 }
 
@@ -750,6 +705,7 @@ pub fn parse_shadowsocks_uri(uri: &str, source: &str) -> Result<ServerNode, Core
         raw_config: trimmed.to_string(),
         public_key: None,
         last_checked_unix: Utc::now().timestamp(),
+        media_ready: false,
     })
 }
 
@@ -867,14 +823,6 @@ fn strip_ipv6_brackets(host: &str) -> String {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host)
         .to_string()
-}
-
-fn format_endpoint(host: &str, port: u16) -> String {
-    if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
 }
 
 fn decode_base64_flexible(input: &str) -> Option<Vec<u8>> {
@@ -1072,5 +1020,6 @@ AllowedIPs = 0.0.0.0/0
             .count();
         assert_eq!(eu, 1);
         assert_eq!(americas, 2);
+        assert_eq!(nodes.iter().filter(|n| n.media_ready).count(), 2);
     }
 }

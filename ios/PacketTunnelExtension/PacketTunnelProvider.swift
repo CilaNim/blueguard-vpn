@@ -15,6 +15,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         static let dnsServerIPKey = "bg_dns_server_ip"
         static let splitEnabledKey = "bg_split_enabled"
         static let excludedRoutesCSVKey = "bg_excluded_routes_csv"
+        static let instagramOptimizationKey = "bg_instagram_opt"
+        static let instagramDirectBypassKey = "bg_instagram_direct"
+        static let instagramBypassDomains = ["instagram.com", "cdninstagram.com", "fbcdn.net"]
 
         static let telemetryRssMBKey = "bg_tunnel_rss_mb"
         static let telemetryMemoryLimitMBKey = "bg_tunnel_memory_limit_mb"
@@ -67,6 +70,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dnsServerIP: String
         let splitEnabled: Bool
         let excludedRoutesCSV: String
+        let instagramOptimization: Bool
+        let instagramDirectBypass: Bool
     }
 
     private let logger = Logger(subsystem: "org.blueguard.vpn.tunnel", category: "PacketTunnel")
@@ -236,6 +241,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dnsServerIP = defaults?.string(forKey: Constants.dnsServerIPKey) ?? "1.1.1.1"
         let splitEnabled = defaults?.bool(forKey: Constants.splitEnabledKey) ?? false
         let excludedCSV = defaults?.string(forKey: Constants.excludedRoutesCSVKey) ?? ""
+        let instagramOpt = defaults?.object(forKey: Constants.instagramOptimizationKey) as? Bool ?? true
+        let instagramDirect = defaults?.bool(forKey: Constants.instagramDirectBypassKey) ?? false
 
         return TunnelConfig(
             wgConfig: rawConfig,
@@ -246,7 +253,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             dnsMode: dnsMode,
             dnsServerIP: dnsServerIP,
             splitEnabled: splitEnabled,
-            excludedRoutesCSV: excludedCSV
+            excludedRoutesCSV: excludedCSV,
+            instagramOptimization: instagramOpt,
+            instagramDirectBypass: instagramDirect
         )
     }
 
@@ -263,8 +272,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         ipv4Settings.includedRoutes = [NEIPv4Route.default()]
 
         var excludedRoutes: [NEIPv4Route] = []
-        if config.splitEnabled {
-            excludedRoutes.append(contentsOf: resolveExcludedRoutes(csv: config.excludedRoutesCSV))
+        if config.splitEnabled || config.instagramDirectBypass {
+            let baseCSV = config.splitEnabled ? config.excludedRoutesCSV : ""
+            excludedRoutes.append(
+                contentsOf: resolveExcludedRoutes(
+                    csv: baseCSV,
+                    includeInstagramDomains: config.instagramDirectBypass
+                )
+            )
         }
         if Self.isValidIPv4(config.endpoint.host) {
             excludedRoutes.append(NEIPv4Route(destinationAddress: config.endpoint.host, subnetMask: "255.255.255.255"))
@@ -293,30 +308,45 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         return settings
     }
 
-    private func resolveExcludedRoutes(csv: String) -> [NEIPv4Route] {
+    private func resolveExcludedRoutes(csv: String, includeInstagramDomains: Bool) -> [NEIPv4Route] {
         let trimmed = csv.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return [] }
+        guard !trimmed.isEmpty || includeInstagramDomains else { return [] }
 
         var routes: [NEIPv4Route] = []
 
-        // Ask Rust core to parse & normalize IP/CIDR excluded routes first.
-        let jsonPtr: UnsafeMutablePointer<CChar>? = trimmed.withCString { cStr in
-            blueguard_ios_excluded_routes_json(cStr)
-        }
-        if let jsonPtr {
-            let jsonText = String(cString: jsonPtr)
-            blueguard_ios_free_string(jsonPtr)
-            routes.append(contentsOf: Self.parseRoutesJSON(jsonText))
+        if !trimmed.isEmpty {
+            // Ask Rust core to parse & normalize IP/CIDR excluded routes first.
+            let jsonPtr: UnsafeMutablePointer<CChar>? = trimmed.withCString { cStr in
+                blueguard_ios_excluded_routes_json(cStr)
+            }
+            if let jsonPtr {
+                let jsonText = String(cString: jsonPtr)
+                blueguard_ios_free_string(jsonPtr)
+                routes.append(contentsOf: Self.parseRoutesJSON(jsonText))
+            }
         }
 
-        // Resolve a bounded set of plain domain entries to IPv4 /32 excluded routes.
-        let domainCandidates = trimmed
-            .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" || $0 == " " })
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.contains("/") && !Self.isValidIPv4($0) && $0.contains(".") }
-            .prefix(Constants.maxDomainLookups)
+        // Build a bounded, deduplicated list of plain domains to resolve to IPv4 /32 excluded routes.
+        var domainCandidates: [String] = []
+        var seenDomains = Set<String>()
+        if includeInstagramDomains {
+            for domain in Constants.instagramBypassDomains {
+                if seenDomains.insert(domain.lowercased()).inserted {
+                    domainCandidates.append(domain)
+                }
+            }
+        }
+        if !trimmed.isEmpty {
+            let parsedDomains = trimmed
+                .split(whereSeparator: { $0 == "," || $0 == "\n" || $0 == ";" || $0 == " " })
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && !$0.contains("/") && !Self.isValidIPv4($0) && $0.contains(".") }
+            for domain in parsedDomains where seenDomains.insert(domain.lowercased()).inserted {
+                domainCandidates.append(domain)
+            }
+        }
 
-        for domain in domainCandidates {
+        for domain in domainCandidates.prefix(Constants.maxDomainLookups) {
             let resolvedIPs = Self.resolveIPv4Addresses(for: domain)
             for ip in resolvedIPs {
                 routes.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))

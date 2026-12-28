@@ -3,6 +3,10 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_DNS_PRIMARY: &str = "https://dns.adguard-dns.com/dns-query";
 pub const DEFAULT_DNS_SECONDARY: &str = "https://dns.adguard-dns.com/dns-query";
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProtocolKind {
     #[serde(rename = "WG")]
@@ -70,6 +74,8 @@ pub struct ServerNode {
     pub raw_config: String,
     pub public_key: Option<String>,
     pub last_checked_unix: i64,
+    #[serde(default)]
+    pub media_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +115,10 @@ pub struct AppSettings {
     pub dns_primary: String,
     pub dns_secondary: String,
     pub dns_protocol: DnsProtocol,
+    #[serde(default = "default_true")]
+    pub instagram_optimization: bool,
+    #[serde(default)]
+    pub instagram_direct_bypass: bool,
 }
 
 impl Default for AppSettings {
@@ -124,6 +134,8 @@ impl Default for AppSettings {
             dns_primary: DEFAULT_DNS_PRIMARY.to_string(),
             dns_secondary: DEFAULT_DNS_SECONDARY.to_string(),
             dns_protocol: DnsProtocol::DoH,
+            instagram_optimization: true,
+            instagram_direct_bypass: false,
         }
     }
 }
@@ -217,9 +229,27 @@ mod tests {
         assert!(s.kill_switch);
         assert!(s.block_ipv6);
         assert!(!s.auto_connect);
+        assert!(s.instagram_optimization);
+        assert!(!s.instagram_direct_bypass);
         assert_eq!(s.preferred_protocol, ProtocolKind::WireGuard);
         assert_eq!(s.dns_protocol, DnsProtocol::DoH);
         assert_eq!(s.dns_primary, DEFAULT_DNS_PRIMARY);
         assert_eq!(s.dns_secondary, DEFAULT_DNS_SECONDARY);
+
+        let legacy_json = r#"{
+            "auto_connect": false,
+            "kill_switch": true,
+            "block_ipv6": true,
+            "split_tunneling": false,
+            "split_excluded_apps": [],
+            "split_excluded_domains": [],
+            "preferred_protocol": "WG",
+            "dns_primary": "https://dns.adguard-dns.com/dns-query",
+            "dns_secondary": "https://dns.adguard-dns.com/dns-query",
+            "dns_protocol": "DoH"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(parsed.instagram_optimization);
+        assert!(!parsed.instagram_direct_bypass);
     }
 }

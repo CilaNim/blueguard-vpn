@@ -3,17 +3,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures_util::StreamExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::models::{ProtocolKind, RefreshProgress, ServerNode};
+use crate::warp::WARP_SOURCE;
 
-pub const DEFAULT_CHECK_CONCURRENCY: usize = 32;
+pub const DEFAULT_CHECK_CONCURRENCY: usize = 24;
 pub const TCP_CONNECT_TIMEOUT_MS: u64 = 1800;
 pub const UDP_PROBE_TIMEOUT_MS: u64 = 1500;
 pub const MAX_ACCEPTABLE_PING_MS: u32 = 1500;
+pub const MEDIA_READY_MAX_RTT_MS: u32 = 150;
+pub const MEDIA_READY_MIN_KBPS: f32 = 256.0;
+
+const MAX_THROUGHPUT_PROBE_BYTES: usize = 256 * 1024;
+const META_SNI_HOST: &str = "i.instagram.com";
 
 /// Minimal 4-byte WireGuard message header type check probe (kept non-malformed length).
 /// Silent-drop peers return no reply; we treat UDP send success without ICMP PortUnreachable as reachable.
@@ -54,7 +62,7 @@ impl NodeChecker {
     }
 
     /// Probes nodes concurrently, removes unreachable or slow relays (`ping_ms > 1500`),
-    /// sorts favorites first, then country_code, then RTT.
+    /// evaluates `media_ready`, and sorts favorites, media-ready nodes, and fast tiers first.
     pub async fn check_all(
         &self,
         nodes: Vec<ServerNode>,
@@ -101,7 +109,21 @@ impl NodeChecker {
                 let now_checked = checked_c.fetch_add(1, AtomicOrdering::Relaxed) + 1;
                 let kept = match rtt {
                     Some(ms) if ms <= max_ping => {
+                        let sni_ok = if !node.source.eq_ignore_ascii_case(WARP_SOURCE)
+                            && ms <= MEDIA_READY_MAX_RTT_MS
+                            && !matches!(node.protocol, ProtocolKind::WireGuard)
+                            && !(node.protocol == ProtocolKind::OpenVpn
+                                && node.city.eq_ignore_ascii_case("UDP"))
+                        {
+                            let sni_limit = tcp_to.min(Duration::from_millis(800));
+                            probe_meta_tls_sni(&node.host, node.port, META_SNI_HOST, sni_limit)
+                                .await
+                        } else {
+                            false
+                        };
+
                         node.ping_ms = Some(ms);
+                        node.media_ready = evaluate_media_ready(&node, ms, sni_ok, None);
                         node.last_checked_unix = Utc::now().timestamp();
                         alive_c.fetch_add(1, AtomicOrdering::Relaxed);
                         Some(node)
@@ -139,6 +161,89 @@ pub async fn probe_tcp_rtt(host: &str, port: u16, limit: Duration) -> Option<u32
         }
         _ => None,
     }
+}
+
+/// Sends a minimal TLS 1.2/1.3 ClientHello with the given SNI and checks for a valid
+/// TLS Handshake record reply (`0x16 0x03 ...`), requiring zero OpenSSL dependency.
+pub async fn probe_meta_tls_sni(host: &str, port: u16, sni: &str, limit: Duration) -> bool {
+    let target = format_target(host, port);
+    let Some(hello) = build_minimal_tls_client_hello(sni) else {
+        return false;
+    };
+
+    let res = timeout(limit, async {
+        let mut stream = TcpStream::connect(&target).await.ok()?;
+        let _ = stream.set_nodelay(true);
+        stream.write_all(&hello).await.ok()?;
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.ok()?;
+        Some(hdr[0] == 0x16 && hdr[1] == 0x03)
+    })
+    .await;
+
+    matches!(res, Ok(Some(true)))
+}
+
+/// Measures approximate throughput in kbps by streaming up to `max_bytes` (capped at 256 KB)
+/// and dropping each chunk immediately so RAM overhead stays near zero.
+pub async fn probe_throughput_kbps(url: &str, max_bytes: usize, limit: Duration) -> Option<f32> {
+    let cap = max_bytes.clamp(1, MAX_THROUGHPUT_PROBE_BYTES);
+    let effective_limit = limit.min(Duration::from_millis(1500));
+
+    let client = reqwest::Client::builder()
+        .timeout(effective_limit)
+        .build()
+        .ok()?;
+
+    let started = Instant::now();
+    let resp = timeout(effective_limit, client.get(url).send())
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let mut stream = resp.bytes_stream();
+    let mut total_bytes = 0usize;
+    while total_bytes < cap {
+        let remaining = effective_limit.checked_sub(started.elapsed())?;
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                drop(chunk);
+            }
+            _ => break,
+        }
+    }
+
+    if total_bytes == 0 {
+        return None;
+    }
+    let elapsed_secs = started.elapsed().as_secs_f64().max(0.001);
+    Some(((total_bytes as f64 * 8.0) / 1000.0 / elapsed_secs) as f32)
+}
+
+/// Determines whether a node qualifies as `media_ready` for fast Instagram Reels/Stories.
+pub fn evaluate_media_ready(
+    node: &ServerNode,
+    rtt_ms: u32,
+    sni_ok: bool,
+    speed_kbps: Option<f32>,
+) -> bool {
+    if node.source.eq_ignore_ascii_case(WARP_SOURCE) {
+        return true;
+    }
+    if rtt_ms > MEDIA_READY_MAX_RTT_MS {
+        return false;
+    }
+    sni_ok
+        || speed_kbps.is_some_and(|kbps| kbps >= MEDIA_READY_MIN_KBPS)
+        || is_vless_reality(node)
+        || is_ss_2022(node)
 }
 
 /// Probes a WireGuard UDP endpoint.
@@ -199,14 +304,107 @@ pub fn sort_nodes(nodes: &mut [ServerNode]) {
     nodes.sort_by(|a, b| {
         b.is_favorite
             .cmp(&a.is_favorite)
-            .then_with(|| a.country_code.cmp(&b.country_code))
+            .then_with(|| b.media_ready.cmp(&a.media_ready))
+            .then_with(|| protocol_tier(a).cmp(&protocol_tier(b)))
             .then_with(|| {
                 let pa = a.ping_ms.unwrap_or(u32::MAX);
                 let pb = b.ping_ms.unwrap_or(u32::MAX);
                 pa.cmp(&pb)
             })
+            .then_with(|| a.country_code.cmp(&b.country_code))
             .then_with(|| a.name.cmp(&b.name))
     });
+}
+
+fn protocol_tier(node: &ServerNode) -> u8 {
+    if node.source.eq_ignore_ascii_case(WARP_SOURCE) {
+        0
+    } else if is_vless_reality(node) {
+        1
+    } else if is_ss_2022(node) {
+        2
+    } else {
+        match node.protocol {
+            ProtocolKind::Shadowsocks => 3,
+            ProtocolKind::Vless => 4,
+            ProtocolKind::WireGuard => 5,
+            ProtocolKind::OpenVpn => 6,
+        }
+    }
+}
+
+fn is_vless_reality(node: &ServerNode) -> bool {
+    node.protocol == ProtocolKind::Vless
+        && node
+            .raw_config
+            .to_ascii_lowercase()
+            .contains("security=reality")
+}
+
+fn is_ss_2022(node: &ServerNode) -> bool {
+    node.protocol == ProtocolKind::Shadowsocks
+        && (node.city.to_ascii_lowercase().starts_with("2022-blake3-")
+            || node
+                .raw_config
+                .to_ascii_lowercase()
+                .contains("2022-blake3-"))
+}
+
+fn build_minimal_tls_client_hello(sni: &str) -> Option<Vec<u8>> {
+    let sni_bytes = sni.trim().as_bytes();
+    if sni_bytes.is_empty() || sni_bytes.len() > 253 {
+        return None;
+    }
+
+    let mut exts = Vec::with_capacity(64 + sni_bytes.len());
+    // server_name (0x0000)
+    let name_len = sni_bytes.len() as u16;
+    let list_len = name_len + 3;
+    exts.extend_from_slice(&0x0000u16.to_be_bytes());
+    exts.extend_from_slice(&(list_len + 2).to_be_bytes());
+    exts.extend_from_slice(&list_len.to_be_bytes());
+    exts.push(0x00); // host_name
+    exts.extend_from_slice(&name_len.to_be_bytes());
+    exts.extend_from_slice(sni_bytes);
+
+    // supported_groups (0x000a): x25519, secp256r1
+    exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17]);
+    // ec_point_formats (0x000b): uncompressed
+    exts.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // signature_algorithms (0x000d)
+    exts.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x0a, 0x00, 0x08, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x02, 0x01,
+    ]);
+    // supported_versions (0x002b): TLS 1.3, TLS 1.2
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+
+    let mut body = Vec::with_capacity(64 + exts.len());
+    body.extend_from_slice(&[0x03, 0x03]); // legacy_version = TLS 1.2
+    let random: [u8; 32] = rand::random();
+    body.extend_from_slice(&random);
+    body.push(0x00); // session_id len = 0
+    // Cipher suites (TLS 1.3 + common TLS 1.2 AEAD)
+    let suites: &[u8] = &[
+        0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xcc, 0xa9, 0xcc, 0xa8,
+    ];
+    body.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+    body.extend_from_slice(suites);
+    body.extend_from_slice(&[0x01, 0x00]); // compression: null
+    body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+    body.extend_from_slice(&exts);
+
+    let hs_len = body.len();
+    let rec_len = hs_len + 4;
+    let mut out = Vec::with_capacity(5 + rec_len);
+    out.push(0x16); // Handshake
+    out.extend_from_slice(&[0x03, 0x01]); // legacy record version TLS 1.0
+    out.extend_from_slice(&(rec_len as u16).to_be_bytes());
+    out.push(0x01); // ClientHello
+    out.push(((hs_len >> 16) & 0xFF) as u8);
+    out.push(((hs_len >> 8) & 0xFF) as u8);
+    out.push((hs_len & 0xFF) as u8);
+    out.extend_from_slice(&body);
+    Some(out)
 }
 
 fn format_target(host: &str, port: u16) -> String {
@@ -265,6 +463,7 @@ mod tests {
             raw_config: String::new(),
             public_key: None,
             last_checked_unix: 0,
+            media_ready: false,
         }
     }
 
@@ -310,20 +509,57 @@ mod tests {
     }
 
     #[test]
-    fn sorts_favorites_then_country_then_ping() {
-        let mut a = make_node("a", "US", "127.0.0.1", 443, false);
-        a.ping_ms = Some(30);
-        let mut b = make_node("b", "DE", "127.0.0.1", 443, false);
-        b.ping_ms = Some(90);
-        let mut c = make_node("c", "DE", "127.0.0.1", 443, false);
-        c.ping_ms = Some(20);
-        let mut d = make_node("d", "JP", "127.0.0.1", 443, true);
-        d.ping_ms = Some(150);
+    fn sorts_favorites_then_media_ready_then_tier_then_ping() {
+        let mut fav = make_node("fav", "JP", "127.0.0.1", 443, true);
+        fav.protocol = ProtocolKind::OpenVpn;
+        fav.ping_ms = Some(200);
 
-        let mut list = vec![a, b, c, d];
+        let mut warp = make_node("warp", "US", "127.0.0.1", 2408, false);
+        warp.protocol = ProtocolKind::WireGuard;
+        warp.source = WARP_SOURCE.to_string();
+        warp.media_ready = true;
+        warp.ping_ms = Some(90);
+
+        let mut reality = make_node("reality", "DE", "127.0.0.1", 443, false);
+        reality.raw_config = "vless://id@host:443?security=reality".to_string();
+        reality.media_ready = true;
+        reality.ping_ms = Some(80);
+
+        let mut ss2022 = make_node("ss2022", "FR", "127.0.0.1", 443, false);
+        ss2022.protocol = ProtocolKind::Shadowsocks;
+        ss2022.city = "2022-BLAKE3-AES-128-GCM".to_string();
+        ss2022.media_ready = true;
+        ss2022.ping_ms = Some(50);
+
+        let mut plain_ss = make_node("ss", "DE", "127.0.0.1", 8388, false);
+        plain_ss.protocol = ProtocolKind::Shadowsocks;
+        plain_ss.ping_ms = Some(20);
+
+        let mut ovpn = make_node("ovpn", "US", "127.0.0.1", 1194, false);
+        ovpn.protocol = ProtocolKind::OpenVpn;
+        ovpn.ping_ms = Some(15);
+
+        let mut list = vec![ovpn, plain_ss, ss2022, reality, warp, fav];
         sort_nodes(&mut list);
 
         let ids: Vec<&str> = list.iter().map(|n| n.id.as_str()).collect();
-        assert_eq!(ids, vec!["d", "c", "b", "a"]);
+        assert_eq!(ids, vec!["fav", "warp", "reality", "ss2022", "ss", "ovpn"]);
+    }
+
+    #[test]
+    fn evaluates_media_ready_policy() {
+        let mut warp = make_node("w", "US", "127.0.0.1", 2408, false);
+        warp.source = WARP_SOURCE.to_string();
+        assert!(evaluate_media_ready(&warp, 500, false, None));
+
+        let mut reality = make_node("r", "DE", "127.0.0.1", 443, false);
+        reality.raw_config = "vless://id@host:443?security=reality".to_string();
+        assert!(evaluate_media_ready(&reality, 120, false, None));
+        assert!(!evaluate_media_ready(&reality, 180, true, Some(1024.0)));
+
+        let plain = make_node("p", "DE", "127.0.0.1", 443, false);
+        assert!(evaluate_media_ready(&plain, 100, true, None));
+        assert!(evaluate_media_ready(&plain, 100, false, Some(300.0)));
+        assert!(!evaluate_media_ready(&plain, 100, false, Some(100.0)));
     }
 }

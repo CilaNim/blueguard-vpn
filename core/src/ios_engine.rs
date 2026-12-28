@@ -6,10 +6,12 @@ use boringtun::noise::{Tunn, TunnResult};
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
 
+use crate::dns_filter;
 use crate::metrics::current_rss_mb;
-use crate::models::CoreError;
+use crate::models::{CoreError, ProtocolKind};
 use crate::tunnel::{build_boringtun, parse_wireguard_config};
 use crate::updater;
+use crate::warp;
 
 pub const IOS_EXT_MEMORY_LIMIT_MB: f32 = 50.0;
 pub const IOS_EXT_SOFT_WARN_MB: f32 = 35.0;
@@ -53,28 +55,99 @@ pub struct IosPacketEngine {
     enc_buf: Box<[u8; PACKET_BUF_SIZE]>,
     dec_buf: Box<[u8; PACKET_BUF_SIZE]>,
     timer_buf: Box<[u8; PACKET_BUF_SIZE]>,
+    scratch_buf: Box<[u8; PACKET_BUF_SIZE]>,
     tx_queue: VecDeque<Vec<u8>>,
+    warp_reserved: Option<[u8; 3]>,
+    instagram_optimization: bool,
+    ipv4_only: bool,
+    node_source: String,
 }
 
 impl IosPacketEngine {
     pub fn new(wg_conf: &str) -> Result<Self, CoreError> {
         let cfg = parse_wireguard_config(wg_conf)?;
+        let warp_reserved = cfg
+            .warp_reserved
+            .or_else(|| warp::extract_warp_reserved_from_conf(wg_conf));
+        let ipv4_only = !cfg.addresses.iter().any(|a| a.contains(':'));
+        let node_source = if warp_reserved.is_some() {
+            warp::WARP_SOURCE.to_string()
+        } else {
+            "wireguard".to_string()
+        };
         let tunn = build_boringtun(&cfg);
         Ok(Self {
             tunn,
             enc_buf: Box::new([0u8; PACKET_BUF_SIZE]),
             dec_buf: Box::new([0u8; PACKET_BUF_SIZE]),
             timer_buf: Box::new([0u8; PACKET_BUF_SIZE]),
+            scratch_buf: Box::new([0u8; PACKET_BUF_SIZE]),
             tx_queue: VecDeque::with_capacity(8),
+            warp_reserved,
+            instagram_optimization: true,
+            ipv4_only,
+            node_source,
         })
+    }
+
+    pub fn set_instagram_optimization(&mut self, enabled: bool) {
+        self.instagram_optimization = enabled;
+    }
+
+    /// Returns a synthetic ICMPv6 Destination Unreachable or ICMPv4 Port Unreachable
+    /// response when an outbound packet should be locally rejected for fast IPv4/HTTP2 fallback.
+    pub fn build_local_reject_packet(&self, ip_packet: &[u8]) -> Option<Vec<u8>> {
+        if !self.instagram_optimization || ip_packet.is_empty() {
+            return None;
+        }
+        if (ip_packet[0] >> 4) == 6 && self.ipv4_only {
+            return dns_filter::build_icmpv6_dest_unreachable(ip_packet);
+        }
+        if dns_filter::is_udp_port_443(ip_packet)
+            && dns_filter::should_block_quic_udp443(
+                ProtocolKind::WireGuard,
+                &self.node_source,
+                false,
+                self.instagram_optimization,
+            )
+        {
+            return dns_filter::build_icmpv4_port_unreachable(ip_packet);
+        }
+        None
     }
 
     pub fn handle_outbound_ip(&mut self, ip_packet: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
         if ip_packet.is_empty() {
             return Ok(None);
         }
-        match self.tunn.encapsulate(ip_packet, &mut *self.enc_buf) {
-            TunnResult::WriteToNetwork(packet) => Ok(Some(packet.to_vec())),
+        let len = ip_packet.len().min(PACKET_BUF_SIZE);
+        self.scratch_buf[..len].copy_from_slice(&ip_packet[..len]);
+        let pkt = &mut self.scratch_buf[..len];
+
+        if self.instagram_optimization {
+            if (pkt[0] >> 4) == 6 && self.ipv4_only {
+                return Ok(None);
+            }
+            if dns_filter::is_udp_port_443(pkt)
+                && dns_filter::should_block_quic_udp443(
+                    ProtocolKind::WireGuard,
+                    &self.node_source,
+                    false,
+                    self.instagram_optimization,
+                )
+            {
+                return Ok(None);
+            }
+            let _ = dns_filter::clamp_tcp_syn_mss(pkt, dns_filter::TCP_MSS_CLAMP);
+        }
+
+        match self.tunn.encapsulate(pkt, &mut *self.enc_buf) {
+            TunnResult::WriteToNetwork(packet) => {
+                if let Some(reserved) = self.warp_reserved {
+                    let _ = warp::apply_warp_reserved_header(packet, reserved);
+                }
+                Ok(Some(packet.to_vec()))
+            }
             TunnResult::Err(err) => Err(CoreError::Tunnel(format!(
                 "wireguard encapsulate error: {err:?}"
             ))),
@@ -92,13 +165,24 @@ impl IosPacketEngine {
             return Ok(None);
         }
 
-        let reply = match self
-            .tunn
-            .decapsulate(None, udp_datagram, &mut *self.dec_buf)
-        {
+        let input: &[u8] = if self.warp_reserved.is_some() {
+            let len = udp_datagram.len().min(PACKET_BUF_SIZE);
+            self.scratch_buf[..len].copy_from_slice(&udp_datagram[..len]);
+            let _ = warp::strip_warp_reserved_header(&mut self.scratch_buf[..len]);
+            &self.scratch_buf[..len]
+        } else {
+            udp_datagram
+        };
+
+        let reply = match self.tunn.decapsulate(None, input, &mut *self.dec_buf) {
             TunnResult::WriteToTunnelV4(packet, _) => return Ok(Some((4, packet.to_vec()))),
             TunnResult::WriteToTunnelV6(packet, _) => return Ok(Some((6, packet.to_vec()))),
-            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            TunnResult::WriteToNetwork(packet) => {
+                if let Some(reserved) = self.warp_reserved {
+                    let _ = warp::apply_warp_reserved_header(packet, reserved);
+                }
+                packet.to_vec()
+            }
             TunnResult::Done => return Ok(None),
             TunnResult::Err(err) => {
                 return Err(CoreError::Tunnel(format!(
@@ -113,7 +197,12 @@ impl IosPacketEngine {
 
     pub fn update_timers(&mut self) -> Option<Vec<u8>> {
         match self.tunn.update_timers(&mut *self.timer_buf) {
-            TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+            TunnResult::WriteToNetwork(packet) => {
+                if let Some(reserved) = self.warp_reserved {
+                    let _ = warp::apply_warp_reserved_header(packet, reserved);
+                }
+                Some(packet.to_vec())
+            }
             TunnResult::Done
             | TunnResult::WriteToTunnelV4(_, _)
             | TunnResult::WriteToTunnelV6(_, _)
@@ -144,7 +233,12 @@ impl IosPacketEngine {
     fn drain_pending_tx(&mut self) {
         for _ in 0..MAX_DECAP_DRAIN_ITERS {
             let reply = match self.tunn.decapsulate(None, &[], &mut *self.dec_buf) {
-                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                TunnResult::WriteToNetwork(packet) => {
+                    if let Some(reserved) = self.warp_reserved {
+                        let _ = warp::apply_warp_reserved_header(packet, reserved);
+                    }
+                    packet.to_vec()
+                }
                 TunnResult::Done
                 | TunnResult::WriteToTunnelV4(_, _)
                 | TunnResult::WriteToTunnelV6(_, _)

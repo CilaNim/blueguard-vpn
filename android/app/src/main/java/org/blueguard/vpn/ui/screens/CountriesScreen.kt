@@ -225,7 +225,12 @@ fun CountriesScreen(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        if (uiState.servers.isEmpty()) {
+        val candidatePool = uiState.allServersSnapshot.ifEmpty { uiState.servers }
+        val optimalNode = candidatePool.firstOrNull {
+            it.source.equals("cloudflare-warp", ignoreCase = true)
+        } ?: candidatePool.firstOrNull { it.mediaReady }
+
+        if (uiState.servers.isEmpty() && optimalNode == null) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -252,14 +257,40 @@ fun CountriesScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 12.dp)
             ) {
-                items(uiState.servers, key = { it.id }) { node ->
-                    val isSelected = node.id == uiState.selectedServer?.id
-                    ServerCard(
-                        node = node,
-                        isSelected = isSelected,
-                        onSelect = { onSelectServer(node) },
-                        onToggleFavorite = { onToggleFavorite(node.id) }
-                    )
+                if (optimalNode != null) {
+                    item(key = "optimal_warp_media") {
+                        OptimalMediaCard(
+                            node = optimalNode,
+                            isSelected = optimalNode.id == uiState.selectedServer?.id,
+                            onSelect = { onSelectServer(optimalNode) }
+                        )
+                    }
+                }
+                if (uiState.servers.isEmpty()) {
+                    item(key = "empty_filtered_hint") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "По текущему фильтру другие серверы не найдены",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BlueGuardColors.OnSurfaceVariant
+                            )
+                        }
+                    }
+                } else {
+                    items(uiState.servers, key = { it.id }) { node ->
+                        val isSelected = node.id == uiState.selectedServer?.id
+                        ServerCard(
+                            node = node,
+                            isSelected = isSelected,
+                            onSelect = { onSelectServer(node) },
+                            onToggleFavorite = { onToggleFavorite(node.id) }
+                        )
+                    }
                 }
             }
         }
@@ -363,6 +394,116 @@ private fun ProtocolChip(
 }
 
 @Composable
+private fun OptimalMediaCard(
+    node: ServerNode,
+    isSelected: Boolean,
+    onSelect: () -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onSelect),
+        shape = RoundedCornerShape(14.dp),
+        color = if (isSelected) BlueGuardColors.SecondaryContainer else BlueGuardColors.SurfaceVariant,
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) BlueGuardColors.Primary else BlueGuardColors.Secondary
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(BlueGuardColors.Primary),
+                contentAlignment = Alignment.Center
+            ) {
+                BoltGlyph()
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Оптимальный (WARP / Медиа)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = BlueGuardColors.OnBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = "Быстрый обход блокировок для Instagram / Reels",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BlueGuardColors.OnSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    MediaBadge(inverted = isSelected)
+                    val pingLabel = node.pingMs?.let { "${node.protocol.wireName} · $it мс" }
+                        ?: node.protocol.wireName
+                    Text(
+                        text = pingLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = BlueGuardColors.PrimaryDark
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MediaBadge(inverted: Boolean = false) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (inverted) BlueGuardColors.Background else BlueGuardColors.SecondaryContainer,
+        border = BorderStroke(0.5.dp, BlueGuardColors.SoftBorder)
+    ) {
+        Text(
+            text = "Медиа",
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = BlueGuardColors.PrimaryDark,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+private fun BoltGlyph() {
+    Canvas(modifier = Modifier.size(20.dp)) {
+        val w = size.width
+        val h = size.height
+        val path = Path().apply {
+            moveTo(w * 0.58f, h * 0.08f)
+            lineTo(w * 0.22f, h * 0.54f)
+            lineTo(w * 0.50f, h * 0.54f)
+            lineTo(w * 0.42f, h * 0.92f)
+            lineTo(w * 0.78f, h * 0.44f)
+            lineTo(w * 0.50f, h * 0.44f)
+            close()
+        }
+        drawPath(path = path, color = BlueGuardColors.White, style = Fill)
+    }
+}
+
+@Composable
 private fun ServerCard(
     node: ServerNode,
     isSelected: Boolean,
@@ -407,13 +548,22 @@ private fun ServerCard(
             Spacer(modifier = Modifier.width(12.dp))
 
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = node.name.ifBlank { node.host },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = BlueGuardColors.OnBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = node.name.ifBlank { node.host },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = BlueGuardColors.OnBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (node.mediaReady) {
+                        MediaBadge()
+                    }
+                }
                 Spacer(modifier = Modifier.height(3.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,

@@ -2,13 +2,18 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+use base64::{engine::general_purpose, Engine as _};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::models::{AppSettings, CoreError, LogEntry, ProtocolKind, ServerNode};
 use crate::updater::UpdateState;
+use crate::warp::WarpProfile;
 
 const MAX_LOG_ROWS: i64 = 5000;
+const WARP_OBF_SALT: &[u8] = b"blueguard-vpn::warp-profile-v1::local-mask";
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS servers (
@@ -27,7 +32,8 @@ CREATE TABLE IF NOT EXISTS servers (
     source            TEXT NOT NULL,
     raw_config        TEXT NOT NULL,
     public_key        TEXT,
-    last_checked_unix INTEGER NOT NULL
+    last_checked_unix INTEGER NOT NULL,
+    media_ready       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_servers_country_ping
@@ -57,6 +63,12 @@ CREATE TABLE IF NOT EXISTS update_state (
     last_check_unix          INTEGER NOT NULL,
     last_remote_version_code INTEGER,
     last_remote_version_name TEXT
+);
+
+CREATE TABLE IF NOT EXISTS warp_profile (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    json_obf     TEXT NOT NULL,
+    updated_unix INTEGER NOT NULL
 );
 "#;
 
@@ -99,6 +111,7 @@ fn row_to_server(row: &Row<'_>) -> rusqlite::Result<ServerNode> {
     let speed_raw: Option<f64> = row.get(9)?;
     let load_raw: Option<i64> = row.get(10)?;
     let fav_raw: i64 = row.get(11)?;
+    let media_ready_raw: i64 = row.get(16)?;
 
     let port = u16::try_from(port_raw).unwrap_or(0);
     let protocol = ProtocolKind::from_str_lossy(&protocol_str).unwrap_or(ProtocolKind::WireGuard);
@@ -123,7 +136,24 @@ fn row_to_server(row: &Row<'_>) -> rusqlite::Result<ServerNode> {
         raw_config: row.get(13)?,
         public_key: row.get(14)?,
         last_checked_unix: row.get(15)?,
+        media_ready: media_ready_raw != 0,
     })
+}
+
+fn xor_obfuscate(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut block_idx: u64 = 0;
+    for chunk in data.chunks(32) {
+        let mut hasher = Sha256::new();
+        hasher.update(WARP_OBF_SALT);
+        hasher.update(block_idx.to_le_bytes());
+        let mask = hasher.finalize();
+        for (b, m) in chunk.iter().zip(mask.iter()) {
+            out.push(b ^ m);
+        }
+        block_idx += 1;
+    }
+    out
 }
 
 fn format_timestamp_utc(unix_secs: i64) -> String {
@@ -152,6 +182,15 @@ impl Database {
 
         conn.execute_batch(PRAGMAS_SQL).map_err(db_err)?;
         conn.execute_batch(SCHEMA_SQL).map_err(db_err)?;
+        if let Err(err) = conn.execute(
+            "ALTER TABLE servers ADD COLUMN media_ready INTEGER NOT NULL DEFAULT 0",
+            [],
+        ) {
+            let msg = err.to_string().to_ascii_lowercase();
+            if !msg.contains("duplicate column") {
+                return Err(db_err(err));
+            }
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -179,11 +218,11 @@ impl Database {
                     INSERT INTO servers (
                         id, name, country_code, country_name, city, host, port, protocol,
                         ping_ms, speed_mbps, load_pct, is_favorite, source, raw_config,
-                        public_key, last_checked_unix
+                        public_key, last_checked_unix, media_ready
                     ) VALUES (
                         ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                         ?9, ?10, ?11, ?12, ?13, ?14,
-                        ?15, ?16
+                        ?15, ?16, ?17
                     )
                     ON CONFLICT(id) DO UPDATE SET
                         name              = excluded.name,
@@ -199,7 +238,8 @@ impl Database {
                         source            = excluded.source,
                         raw_config        = excluded.raw_config,
                         public_key        = excluded.public_key,
-                        last_checked_unix = excluded.last_checked_unix
+                        last_checked_unix = excluded.last_checked_unix,
+                        media_ready       = excluded.media_ready
                     "#,
                 )
                 .map_err(db_err)?;
@@ -210,6 +250,7 @@ impl Database {
                 let speed_f64 = node.speed_mbps.map(f64::from);
                 let load_i64 = node.load_pct.map(i64::from);
                 let fav_i64 = i64::from(node.is_favorite);
+                let media_ready_i64 = i64::from(node.media_ready);
 
                 stmt.execute(params![
                     node.id,
@@ -228,6 +269,7 @@ impl Database {
                     node.raw_config,
                     node.public_key,
                     node.last_checked_unix,
+                    media_ready_i64,
                 ])
                 .map_err(db_err)?;
             }
@@ -255,7 +297,7 @@ impl Database {
                 SELECT
                     id, name, country_code, country_name, city, host, port, protocol,
                     ping_ms, speed_mbps, load_pct, is_favorite, source, raw_config,
-                    public_key, last_checked_unix
+                    public_key, last_checked_unix, media_ready
                 FROM servers
                 WHERE (?1 IS NULL OR (
                     LOWER(name) LIKE ?1 ESCAPE '\'
@@ -265,7 +307,7 @@ impl Database {
                     OR LOWER(host) LIKE ?1 ESCAPE '\'
                 ))
                   AND (?2 IS NULL OR protocol = ?2)
-                ORDER BY is_favorite DESC, COALESCE(ping_ms, 99999) ASC, country_code ASC
+                ORDER BY is_favorite DESC, media_ready DESC, COALESCE(ping_ms, 99999) ASC, country_code ASC
                 "#,
             )
             .map_err(db_err)?;
@@ -289,7 +331,7 @@ impl Database {
                 SELECT
                     id, name, country_code, country_name, city, host, port, protocol,
                     ping_ms, speed_mbps, load_pct, is_favorite, source, raw_config,
-                    public_key, last_checked_unix
+                    public_key, last_checked_unix, media_ready
                 FROM servers
                 WHERE id = ?1
                 LIMIT 1
@@ -564,6 +606,52 @@ impl Database {
 
         Ok(())
     }
+
+    pub fn save_warp_profile(&self, profile: &WarpProfile) -> Result<(), CoreError> {
+        let mut json_bytes = serde_json::to_vec(profile)
+            .map_err(|err| CoreError::Parse(format!("failed to serialize warp profile: {err}")))?;
+        let obf_bytes = xor_obfuscate(&json_bytes);
+        json_bytes.zeroize();
+        let json_obf = general_purpose::STANDARD.encode(obf_bytes);
+        let now = Utc::now().timestamp();
+
+        let conn = self.lock_conn();
+        conn.execute(
+            r#"
+            INSERT INTO warp_profile (id, json_obf, updated_unix)
+            VALUES (1, ?1, ?2)
+            ON CONFLICT(id) DO UPDATE SET
+                json_obf     = excluded.json_obf,
+                updated_unix = excluded.updated_unix
+            "#,
+            params![json_obf, now],
+        )
+        .map_err(db_err)?;
+
+        Ok(())
+    }
+
+    pub fn load_warp_profile(&self) -> Result<Option<WarpProfile>, CoreError> {
+        let conn = self.lock_conn();
+        let raw_obf: Option<String> = conn
+            .query_row("SELECT json_obf FROM warp_profile WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(db_err)?;
+
+        let Some(encoded) = raw_obf else {
+            return Ok(None);
+        };
+        let obf_bytes = general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|err| CoreError::Parse(format!("invalid warp profile encoding: {err}")))?;
+        let mut plain_bytes = xor_obfuscate(&obf_bytes);
+        let parsed = serde_json::from_slice::<WarpProfile>(&plain_bytes)
+            .map_err(|err| CoreError::Parse(format!("invalid warp profile payload: {err}")));
+        plain_bytes.zeroize();
+        parsed.map(Some)
+    }
 }
 
 #[cfg(test)]
@@ -603,6 +691,7 @@ mod tests {
                 .to_string(),
             public_key: Some("pk_test".to_string()),
             last_checked_unix: 1_700_000_000,
+            media_ready: false,
         }
     }
 
@@ -859,5 +948,77 @@ mod tests {
         };
         db.save_update_state(&updated).unwrap();
         assert_eq!(db.get_update_state().unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn warp_profile_roundtrip_and_obfuscation() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        assert!(db.load_warp_profile().unwrap().is_none());
+
+        let secret_key = general_purpose::STANDARD.encode([42u8; 32]);
+        let profile = WarpProfile {
+            private_key_b64: secret_key.clone(),
+            public_key_b64: general_purpose::STANDARD.encode([7u8; 32]),
+            client_id_b64: general_purpose::STANDARD.encode([11, 22, 33]),
+            reserved: [11, 22, 33],
+            endpoint_host: "engage.cloudflareclient.com".to_string(),
+            endpoint_port: 2408,
+            address_v4: "172.16.0.2".to_string(),
+            address_v6: Some("2606:4700:110::2".to_string()),
+            peer_public_key_b64: general_purpose::STANDARD.encode([9u8; 32]),
+            created_unix: 1_735_000_000,
+        };
+
+        db.save_warp_profile(&profile).unwrap();
+        let stored_raw: String = {
+            let conn = db.lock_conn();
+            conn.query_row(
+                "SELECT json_obf FROM warp_profile WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(!stored_raw.contains(&secret_key));
+
+        let loaded = db.load_warp_profile().unwrap().unwrap();
+        assert_eq!(loaded.private_key_b64, secret_key);
+        assert_eq!(loaded.reserved, [11, 22, 33]);
+        assert_eq!(loaded.endpoint_port, 2408);
+    }
+
+    #[test]
+    fn list_servers_prioritizes_media_ready_after_favorites() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let fast_plain = sample_server(
+            "fast",
+            "Fast Plain",
+            "DE",
+            ProtocolKind::Vless,
+            Some(20),
+            false,
+        );
+        let mut media = sample_server(
+            "media",
+            "Media Ready",
+            "NL",
+            ProtocolKind::WireGuard,
+            Some(90),
+            false,
+        );
+        media.media_ready = true;
+        let fav = sample_server(
+            "fav",
+            "Favorite Slow",
+            "JP",
+            ProtocolKind::OpenVpn,
+            Some(200),
+            true,
+        );
+
+        db.upsert_servers(&[fast_plain, media, fav]).unwrap();
+        let all = db.list_servers(None, None).unwrap();
+        let ids: Vec<&str> = all.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["fav", "media", "fast"]);
     }
 }

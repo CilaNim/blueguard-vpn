@@ -1,5 +1,7 @@
 package org.blueguard.vpn.ui.screens
 
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -54,9 +56,12 @@ import org.blueguard.vpn.core.AppUpdater
 import org.blueguard.vpn.core.DnsProtocol
 import org.blueguard.vpn.core.ProtocolKind
 import org.blueguard.vpn.core.SettingsBackup
+import org.blueguard.vpn.core.TunnelStatus
 import org.blueguard.vpn.ui.VpnUiState
 import org.blueguard.vpn.ui.theme.BlueGuardColors
+import org.blueguard.vpn.vpn.BlueGuardVpnService
 import org.blueguard.vpn.vpn.PaymentApps
+import org.blueguard.vpn.vpn.VpnRuntimeState
 
 @Composable
 fun SettingsScreen(
@@ -72,6 +77,9 @@ fun SettingsScreen(
     onCheckUpdates: () -> Unit = {},
     onDownloadUpdate: () -> Unit = {},
     onInstallUpdate: () -> Unit = {},
+    onSetInstagramOptimization: ((Boolean, Context) -> Unit)? = null,
+    onSetInstagramDirectBypass: ((Boolean, Context) -> Unit)? = null,
+    onReloadSplitTunnel: ((Context) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val settings = uiState.settings
@@ -142,7 +150,46 @@ fun SettingsScreen(
         }
 
         item {
+            val ctx = LocalContext.current
             SettingsCard(title = "Подключение и защита") {
+                ToggleRow(
+                    title = "Оптимизация для Instagram и медиа",
+                    subtitle = "MTU 1280, MSS 1240, фильтр AAAA на IPv4, умный сброс UDP:443 и приоритет WARP / media_ready",
+                    checked = settings.instagramOptimization,
+                    onCheckedChange = { checked ->
+                        val appCtx = ctx.applicationContext
+                        if (onSetInstagramOptimization != null) {
+                            onSetInstagramOptimization(checked, appCtx)
+                        } else {
+                            onUpdateSettings { it.copy(instagramOptimization = checked) }
+                            if (onReloadSplitTunnel != null) {
+                                onReloadSplitTunnel(appCtx)
+                            } else {
+                                defaultReloadSplitTunnel(appCtx)
+                            }
+                        }
+                    }
+                )
+                BlueDivider()
+                ToggleRow(
+                    title = "Прямой доступ для Instagram (Без VPN)",
+                    subtitle = "Приложение com.instagram.android идёт напрямую мимо VPN без обрыва туннеля",
+                    checked = settings.instagramDirectBypass,
+                    onCheckedChange = { checked ->
+                        val appCtx = ctx.applicationContext
+                        if (onSetInstagramDirectBypass != null) {
+                            onSetInstagramDirectBypass(checked, appCtx)
+                        } else {
+                            onUpdateSettings { it.copy(instagramDirectBypass = checked) }
+                            if (onReloadSplitTunnel != null) {
+                                onReloadSplitTunnel(appCtx)
+                            } else {
+                                defaultReloadSplitTunnel(appCtx)
+                            }
+                        }
+                    }
+                )
+                BlueDivider()
                 ToggleRow(
                     title = "Автоподключение при старте",
                     subtitle = "Поднимать туннель к выбранному серверу при открытии",
@@ -848,4 +895,20 @@ private fun BlueDivider() {
         thickness = 1.dp,
         color = BlueGuardColors.SecondaryContainer
     )
+}
+
+private fun defaultReloadSplitTunnel(context: Context) {
+    val status = VpnRuntimeState.state.value.status
+    val isActive = status is TunnelStatus.Connected ||
+        status is TunnelStatus.Connecting ||
+        status is TunnelStatus.Reconnecting
+    if (!isActive) return
+    val appContext = context.applicationContext
+    val intent = Intent(appContext, BlueGuardVpnService::class.java).apply {
+        action = BlueGuardVpnService.ACTION_RELOAD_SPLIT
+    }
+    try {
+        appContext.startService(intent)
+    } catch (_: Throwable) {
+    }
 }

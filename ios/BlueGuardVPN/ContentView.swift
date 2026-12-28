@@ -427,7 +427,7 @@ private struct ServersView: View {
     @State private var showImportSheet = false
 
     private var filteredServers: [ServerProfile] {
-        vpnManager.servers.filter { server in
+        let filtered = vpnManager.servers.filter { server in
             if favoritesOnly && !server.isFavorite {
                 return false
             }
@@ -443,6 +443,14 @@ private struct ServersView: View {
                 || server.city.lowercased().contains(query)
                 || server.host.lowercased().contains(query)
         }
+        return filtered.sorted { lhs, rhs in
+            if lhs.isFavorite != rhs.isFavorite { return lhs.isFavorite }
+            if lhs.mediaReady != rhs.mediaReady { return lhs.mediaReady }
+            let lp = lhs.pingMs ?? Int.max
+            let rp = rhs.pingMs ?? Int.max
+            if lp != rp { return lp < rp }
+            return lhs.countryCode < rhs.countryCode
+        }
     }
 
     var body: some View {
@@ -450,6 +458,7 @@ private struct ServersView: View {
             VStack(spacing: 12) {
                 searchBar
                 filterChipsRow
+                optimalWarpCard
 
                 if filteredServers.isEmpty {
                     emptyState
@@ -562,6 +571,66 @@ private struct ServersView: View {
         .buttonStyle(.plain)
     }
 
+    private var optimalWarpCard: some View {
+        let optimal = vpnManager.optimalMediaServer
+        let isSelected = optimal != nil && vpnManager.selectedServer?.id == optimal?.id
+        return Button {
+            if vpnManager.selectOptimalMediaServer() == nil {
+                vpnManager.alertMessage = "Импортируйте WireGuard (.conf) сервер, чтобы выбрать оптимальный узел."
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Text("WM")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(BlueGuardTheme.onPrimary)
+                    .frame(width: 44, height: 44)
+                    .background(BlueGuardTheme.primary)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("Оптимальный (WARP / Медиа)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(BlueGuardTheme.textPrimary)
+                            .lineLimit(1)
+                        mediaBadge
+                    }
+                    if let optimal {
+                        Text("\(optimal.name) · \(optimal.endpointDisplay)")
+                            .font(.caption)
+                            .foregroundStyle(BlueGuardTheme.textAccent)
+                            .lineLimit(1)
+                    } else {
+                        Text("Подбирает лучший WARP или медиа-сервер")
+                            .font(.caption)
+                            .foregroundStyle(BlueGuardTheme.textAccent)
+                            .lineLimit(1)
+                    }
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(BlueGuardTheme.primary)
+            }
+            .padding(12)
+            .blueGuardCard(highlighted: isSelected || true)
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+    }
+
+    private var mediaBadge: some View {
+        Text("Медиа")
+            .font(.caption2.weight(.bold))
+            .foregroundStyle(BlueGuardTheme.primaryDark)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(BlueGuardTheme.softContainer)
+            .clipShape(Capsule())
+    }
+
     private func serverRow(_ server: ServerProfile) -> some View {
         let isSelected = vpnManager.selectedServer?.id == server.id
         return HStack(spacing: 12) {
@@ -578,6 +647,9 @@ private struct ServersView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(BlueGuardTheme.textPrimary)
                         .lineLimit(1)
+                    if server.mediaReady {
+                        mediaBadge
+                    }
                     Text(server.protocolKind.rawValue)
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(BlueGuardTheme.primary)
@@ -830,6 +902,48 @@ private struct SettingsView: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(BlueGuardTheme.textPrimary)
                     Text("Блокировать весь трафик вне VPN при обрыве туннеля")
+                        .font(.caption)
+                        .foregroundStyle(BlueGuardTheme.textAccent)
+                }
+            }
+            .tint(BlueGuardTheme.primary)
+
+            Divider()
+                .overlay(BlueGuardTheme.borderSoft)
+
+            Toggle(isOn: Binding(
+                get: { vpnManager.settings.instagramOptimization },
+                set: {
+                    vpnManager.settings.instagramOptimization = $0
+                    vpnManager.saveSettings()
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Оптимизация для Instagram и медиа")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(BlueGuardTheme.textPrimary)
+                    Text("Ускоряет Reels, Stories и Meta CDN (MTU 1280)")
+                        .font(.caption)
+                        .foregroundStyle(BlueGuardTheme.textAccent)
+                }
+            }
+            .tint(BlueGuardTheme.primary)
+
+            Divider()
+                .overlay(BlueGuardTheme.borderSoft)
+
+            Toggle(isOn: Binding(
+                get: { vpnManager.settings.instagramDirectBypass },
+                set: {
+                    vpnManager.settings.instagramDirectBypass = $0
+                    vpnManager.saveSettings()
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Прямой доступ для Instagram (Без VPN)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(BlueGuardTheme.textPrimary)
+                    Text("Автоматически добавляет instagram.com, cdninstagram.com и fbcdn.net в excludedRoutes")
                         .font(.caption)
                         .foregroundStyle(BlueGuardTheme.textAccent)
                 }

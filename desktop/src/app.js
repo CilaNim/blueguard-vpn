@@ -14,10 +14,14 @@
     version_name: "1.3.5",
   };
 
+  const INSTAGRAM_DOMAINS = ["instagram.com", "cdninstagram.com", "fbcdn.net"];
+
   const DEFAULT_SETTINGS = {
     auto_connect: false,
     kill_switch: true,
     block_ipv6: true,
+    instagram_optimization: true,
+    instagram_direct_bypass: false,
     split_tunneling: false,
     split_excluded_apps: [],
     split_excluded_domains: [],
@@ -126,11 +130,15 @@
     refreshProgressTrack: document.getElementById("refresh-progress-track"),
     refreshProgressFill: document.getElementById("refresh-progress-fill"),
     countriesNotice: document.getElementById("countries-notice"),
+    optimalWarpCard: document.getElementById("optimal-warp-card"),
+    optimalWarpSub: document.getElementById("optimal-warp-sub"),
     serverList: document.getElementById("server-list"),
 
     toggleAutoConnect: document.getElementById("toggle-auto-connect"),
     toggleKillSwitch: document.getElementById("toggle-kill-switch"),
     toggleIpv6: document.getElementById("toggle-ipv6"),
+    toggleInstagramOpt: document.getElementById("toggle-instagram-opt"),
+    toggleInstagramDirect: document.getElementById("toggle-instagram-direct"),
     toggleSplit: document.getElementById("toggle-split"),
     splitEditor: document.getElementById("split-editor"),
     splitAppsInput: document.getElementById("split-apps-input"),
@@ -374,6 +382,7 @@
         speed_mbps: null,
         load_pct: null,
         is_favorite: false,
+        media_ready: false,
         source: "import",
         raw_config: raw,
         public_key: publicKey,
@@ -404,6 +413,7 @@
           speed_mbps: null,
           load_pct: null,
           is_favorite: false,
+          media_ready: false,
           source: "import",
           raw_config: raw,
           public_key: null,
@@ -445,6 +455,7 @@
           speed_mbps: null,
           load_pct: null,
           is_favorite: false,
+          media_ready: false,
           source: "import",
           raw_config: line,
           public_key: parsedUrl.searchParams.get("pbk") || null,
@@ -497,6 +508,7 @@
           speed_mbps: null,
           load_pct: null,
           is_favorite: false,
+          media_ready: false,
           source: "import",
           raw_config: line,
           public_key: null,
@@ -605,7 +617,8 @@
       }
 
       list.sort((a, b) => {
-        if (a.is_favorite !== b.is_favorite) return a.is_favorite ? -1 : 1;
+        if (Boolean(a.is_favorite) !== Boolean(b.is_favorite)) return a.is_favorite ? -1 : 1;
+        if (Boolean(a.media_ready) !== Boolean(b.media_ready)) return a.media_ready ? -1 : 1;
         const pa = typeof a.ping_ms === "number" ? a.ping_ms : 99999;
         const pb = typeof b.ping_ms === "number" ? b.ping_ms : 99999;
         if (pa !== pb) return pa - pb;
@@ -935,7 +948,28 @@
     renderMetrics(state.snapshot);
   }
 
+  function findOptimalWarpServer() {
+    return (
+      state.servers.find((node) => node.source === "cloudflare-warp") ||
+      state.servers.find((node) => node.media_ready === true) ||
+      null
+    );
+  }
+
+  function renderOptimalWarpCard() {
+    if (!el.optimalWarpCard) return;
+    const optimal = findOptimalWarpServer();
+    el.optimalWarpCard.classList.toggle("is-selected", Boolean(optimal && optimal.id === state.selectedServerId));
+    if (optimal) {
+      const rttPart = typeof optimal.ping_ms === "number" ? ` · ${optimal.ping_ms} ms` : "";
+      el.optimalWarpSub.textContent = `${optimal.country_name || optimal.name} · ${optimal.protocol || "WG"}${rttPart}`;
+    } else {
+      el.optimalWarpSub.textContent = "Подбирает лучший WARP или медиа-сервер";
+    }
+  }
+
   function renderServerList() {
+    renderOptimalWarpCard();
     el.serverList.innerHTML = "";
 
     if (state.servers.length === 0) {
@@ -977,14 +1011,25 @@
       const info = document.createElement("span");
       info.className = "server-item-info";
 
+      const titleRow = document.createElement("span");
+      titleRow.className = "server-item-title-row";
+
       const title = document.createElement("span");
       title.className = "server-item-title";
       title.textContent = node.country_name || node.name;
+      titleRow.appendChild(title);
+
+      if (node.media_ready === true) {
+        const mediaBadge = document.createElement("span");
+        mediaBadge.className = "media-badge";
+        mediaBadge.textContent = "Медиа";
+        titleRow.appendChild(mediaBadge);
+      }
 
       const sub = document.createElement("span");
       sub.className = "server-item-sub";
       sub.textContent = formatServerSubtitle(node, true);
-      info.append(title, sub);
+      info.append(titleRow, sub);
 
       const badges = document.createElement("span");
       badges.className = "server-item-badges";
@@ -1046,6 +1091,8 @@
     applySwitchState(el.toggleAutoConnect, state.settings.auto_connect);
     applySwitchState(el.toggleKillSwitch, state.settings.kill_switch);
     applySwitchState(el.toggleIpv6, state.settings.block_ipv6);
+    applySwitchState(el.toggleInstagramOpt, state.settings.instagram_optimization !== false);
+    applySwitchState(el.toggleInstagramDirect, Boolean(state.settings.instagram_direct_bypass));
     applySwitchState(el.toggleSplit, state.settings.split_tunneling);
     el.splitEditor.hidden = !state.settings.split_tunneling;
 
@@ -1445,6 +1492,14 @@
     }
 
     el.refreshServersBtn.addEventListener("click", () => void handleRefreshServers());
+    el.optimalWarpCard.addEventListener("click", () => {
+      const target = findOptimalWarpServer();
+      if (!target) {
+        setNotice(el.countriesNotice, "WARP или медиа-сервер не найден. Обновите список серверов.", false);
+        return;
+      }
+      void selectAndConnectServer(target.id);
+    });
     el.openImportBtn.addEventListener("click", openImportModal);
     el.closeImportBtn.addEventListener("click", closeImportModal);
     el.cancelImportBtn.addEventListener("click", closeImportModal);
@@ -1469,6 +1524,34 @@
     });
     el.toggleIpv6.addEventListener("click", () => {
       void persistSettings({ block_ipv6: !state.settings.block_ipv6 });
+    });
+    el.toggleInstagramOpt.addEventListener("click", () => {
+      const next = !(state.settings.instagram_optimization !== false);
+      void persistSettings({ instagram_optimization: next });
+    });
+    el.toggleInstagramDirect.addEventListener("click", () => {
+      const next = !Boolean(state.settings.instagram_direct_bypass);
+      const currentDomains = Array.isArray(state.settings.split_excluded_domains)
+        ? state.settings.split_excluded_domains.map((d) => String(d).trim()).filter(Boolean)
+        : [];
+      const metaSet = new Set(INSTAGRAM_DOMAINS.map((d) => d.toLowerCase()));
+      let nextDomains;
+      if (next) {
+        nextDomains = [...currentDomains];
+        const existingLower = new Set(currentDomains.map((d) => d.toLowerCase()));
+        for (const domain of INSTAGRAM_DOMAINS) {
+          if (!existingLower.has(domain.toLowerCase())) {
+            nextDomains.push(domain);
+            existingLower.add(domain.toLowerCase());
+          }
+        }
+      } else {
+        nextDomains = currentDomains.filter((d) => !metaSet.has(d.toLowerCase()));
+      }
+      void persistSettings({
+        instagram_direct_bypass: next,
+        split_excluded_domains: nextDomains,
+      });
     });
     el.toggleSplit.addEventListener("click", () => {
       void persistSettings({ split_tunneling: !state.settings.split_tunneling });

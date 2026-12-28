@@ -108,7 +108,8 @@ data class ServerNode(
     val source: String = "",
     @SerialName("raw_config") val rawConfig: String = "",
     @SerialName("public_key") val publicKey: String? = null,
-    @SerialName("last_checked_unix") val lastCheckedUnix: Long = 0L
+    @SerialName("last_checked_unix") val lastCheckedUnix: Long = 0L,
+    @SerialName("media_ready") val mediaReady: Boolean = false
 )
 
 @Serializable(with = TunnelStatusSerializer::class)
@@ -195,7 +196,9 @@ data class AppSettings(
     @SerialName("preferred_protocol") val preferredProtocol: ProtocolKind = ProtocolKind.WireGuard,
     @SerialName("dns_primary") val dnsPrimary: String = "https://dns.adguard-dns.com/dns-query",
     @SerialName("dns_secondary") val dnsSecondary: String = "https://dns.adguard-dns.com/dns-query",
-    @SerialName("dns_protocol") val dnsProtocol: DnsProtocol = DnsProtocol.DoH
+    @SerialName("dns_protocol") val dnsProtocol: DnsProtocol = DnsProtocol.DoH,
+    @SerialName("instagram_optimization") val instagramOptimization: Boolean = true,
+    @SerialName("instagram_direct_bypass") val instagramDirectBypass: Boolean = false
 )
 
 fun extractNativeError(rawJson: String): String? {

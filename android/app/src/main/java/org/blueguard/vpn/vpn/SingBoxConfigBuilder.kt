@@ -49,9 +49,11 @@ object SingBoxConfigBuilder {
         node: ServerNode,
         settings: AppSettings,
         bootstrapDnsIp: String = DEFAULT_BOOTSTRAP_DNS_IP,
-        directDnsFallback: Boolean = false
+        directDnsFallback: Boolean = false,
+        instagramOptimization: Boolean = settings.instagramOptimization
     ): String {
         val isWireGuard = node.protocol == ProtocolKind.WireGuard
+        val isWarpNode = node.source.equals("cloudflare-warp", ignoreCase = true)
         val outboundOrEndpoint = when (node.protocol) {
             ProtocolKind.Vless -> buildVlessOutbound(node)
             ProtocolKind.Shadowsocks -> buildShadowsocksOutbound(node)
@@ -189,14 +191,18 @@ object SingBoxConfigBuilder {
                                     put("outbound", "direct")
                                 }
                             )
-                            // 5. Reject QUIC/HTTP3 (UDP:443) so YouTube & Instagram immediately use fast TCP HTTP/2
-                            add(
-                                buildJsonObject {
-                                    put("network", "udp")
-                                    put("port", 443)
-                                    put("action", "reject")
-                                }
-                            )
+                            // 5. Reject QUIC/HTTP3 (UDP:443) for TCP/VLESS/SS outbounds when Instagram optimization
+                            //    is enabled so Meta/YouTube immediately switch to HTTP/2 over TCP.
+                            //    Keep UDP:443 open for WireGuard / Cloudflare WARP endpoints so QUIC works natively.
+                            if (instagramOptimization && !isWireGuard && !isWarpNode) {
+                                add(
+                                    buildJsonObject {
+                                        put("network", "udp")
+                                        put("port", 443)
+                                        put("action", "reject")
+                                    }
+                                )
+                            }
                             add(
                                 buildJsonObject {
                                     put("ip_is_private", true)

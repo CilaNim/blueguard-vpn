@@ -15,10 +15,12 @@ use url::Url;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::db::Database;
+use crate::dns_filter;
 use crate::metrics::{current_rss_mb, TrafficCounters};
 use crate::models::{
     AppSettings, CoreError, DnsProtocol, ProtocolKind, ServerNode, TunnelSnapshot, TunnelStatus,
 };
+use crate::warp;
 
 const PACKET_BUF_SIZE: usize = 4096;
 const WG_TIMER_INTERVAL_MS: u64 = 250;
@@ -53,6 +55,7 @@ pub struct WireGuardConfig {
     pub allowed_ips: Vec<String>,
     pub mtu: u16,
     pub persistent_keepalive: Option<u16>,
+    pub warp_reserved: Option<[u8; 3]>,
 }
 
 pub fn decode_wg_key_base64(raw: &str) -> Result<[u8; 32], CoreError> {
@@ -165,6 +168,8 @@ pub fn parse_wireguard_config(raw: &str) -> Result<WireGuardConfig, CoreError> {
         allowed_ips.push("0.0.0.0/0".to_string());
     }
 
+    let warp_reserved = warp::extract_warp_reserved_from_conf(raw);
+
     Ok(WireGuardConfig {
         private_key,
         peer_public_key,
@@ -175,6 +180,7 @@ pub fn parse_wireguard_config(raw: &str) -> Result<WireGuardConfig, CoreError> {
         allowed_ips,
         mtu,
         persistent_keepalive,
+        warp_reserved,
     })
 }
 
@@ -493,6 +499,9 @@ async fn run_wireguard_loop(
     metrics: Arc<TrafficCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
     dry_run: bool,
+    node_source: String,
+    instagram_optimization: bool,
+    block_ipv6: bool,
 ) {
     let mut tunn = build_boringtun(&cfg);
     let mut tun_read_buf = Box::new([0u8; PACKET_BUF_SIZE]);
@@ -500,6 +509,14 @@ async fn run_wireguard_loop(
     let mut wg_enc_buf = Box::new([0u8; PACKET_BUF_SIZE]);
     let mut wg_dec_buf = Box::new([0u8; PACKET_BUF_SIZE]);
     let mut timer_buf = Box::new([0u8; PACKET_BUF_SIZE]);
+    let warp_reserved = cfg.warp_reserved;
+    let ipv4_only = block_ipv6 || !cfg.addresses.iter().any(|a| a.contains(':'));
+    let block_quic = dns_filter::should_block_quic_udp443(
+        ProtocolKind::WireGuard,
+        &node_source,
+        false,
+        instagram_optimization,
+    );
 
     if dry_run {
         let _ = shutdown_rx.changed().await;
@@ -535,6 +552,9 @@ async fn run_wireguard_loop(
 
     // Kick off initial handshake packet.
     if let TunnResult::WriteToNetwork(packet) = tunn.update_timers(&mut *timer_buf) {
+        if let Some(reserved) = warp_reserved {
+            let _ = warp::apply_warp_reserved_header(packet, reserved);
+        }
         if let Ok(sent) = udp.send_to(packet, peer_addr).await {
             metrics.add_tx(sent as u64);
         }
@@ -551,6 +571,9 @@ async fn run_wireguard_loop(
             _ = tick.tick() => {
                 match tunn.update_timers(&mut *timer_buf) {
                     TunnResult::WriteToNetwork(packet) => {
+                        if let Some(reserved) = warp_reserved {
+                            let _ = warp::apply_warp_reserved_header(packet, reserved);
+                        }
                         if let Ok(sent) = udp.send_to(packet, peer_addr).await {
                             metrics.add_tx(sent as u64);
                         }
@@ -565,12 +588,19 @@ async fn run_wireguard_loop(
                 match udp_res {
                     Ok((len, src_addr)) => {
                         metrics.add_rx(len as u64);
+                        let datagram = &mut udp_recv_buf[..len];
+                        if warp_reserved.is_some() {
+                            let _ = warp::strip_warp_reserved_header(datagram);
+                        }
                         match tunn.decapsulate(
                             Some(src_addr.ip()),
-                            &udp_recv_buf[..len],
+                            datagram,
                             &mut *wg_dec_buf,
                         ) {
                             TunnResult::WriteToNetwork(packet) => {
+                                if let Some(reserved) = warp_reserved {
+                                    let _ = warp::apply_warp_reserved_header(packet, reserved);
+                                }
                                 if let Ok(sent) = udp.send_to(packet, peer_addr).await {
                                     metrics.add_tx(sent as u64);
                                 }
@@ -595,8 +625,35 @@ async fn run_wireguard_loop(
             tun_res = tun.read_packet(&mut *tun_read_buf) => {
                 match tun_res {
                     Ok(len) if len > 0 => {
-                        match tunn.encapsulate(&tun_read_buf[..len], &mut *wg_enc_buf) {
+                        let pkt = &mut tun_read_buf[..len];
+                        if instagram_optimization {
+                            if (pkt[0] >> 4) == 6 && ipv4_only {
+                                if let Some(icmp6) =
+                                    dns_filter::build_icmpv6_dest_unreachable(pkt)
+                                {
+                                    if let Err(err) = tun.write_packet(&icmp6).await {
+                                        debug!("icmpv6 reject write failed: {err}");
+                                    }
+                                }
+                                continue;
+                            }
+                            if block_quic && dns_filter::is_udp_port_443(pkt) {
+                                if let Some(icmp4) =
+                                    dns_filter::build_icmpv4_port_unreachable(pkt)
+                                {
+                                    if let Err(err) = tun.write_packet(&icmp4).await {
+                                        debug!("icmpv4 quic reject write failed: {err}");
+                                    }
+                                }
+                                continue;
+                            }
+                            let _ = dns_filter::clamp_tcp_syn_mss(pkt, dns_filter::TCP_MSS_CLAMP);
+                        }
+                        match tunn.encapsulate(pkt, &mut *wg_enc_buf) {
                             TunnResult::WriteToNetwork(packet) => {
+                                if let Some(reserved) = warp_reserved {
+                                    let _ = warp::apply_warp_reserved_header(packet, reserved);
+                                }
                                 if let Ok(sent) = udp.send_to(packet, peer_addr).await {
                                     metrics.add_tx(sent as u64);
                                 }
@@ -1832,7 +1889,14 @@ impl TunnelManager {
                 };
                 let metrics = Arc::clone(&self.metrics);
                 Ok(tokio::spawn(run_wireguard_loop(
-                    cfg, tun, metrics, rx, dry_run,
+                    cfg,
+                    tun,
+                    metrics,
+                    rx,
+                    dry_run,
+                    node.source.clone(),
+                    settings.instagram_optimization,
+                    settings.block_ipv6,
                 )))
             }
             TransportBackend::Vless(vless) => {
@@ -2151,6 +2215,7 @@ mod tests {
             raw_config: sample_wg_conf(),
             public_key: None,
             last_checked_unix: 1_700_000_000,
+            media_ready: false,
         };
 
         let settings = AppSettings::default();

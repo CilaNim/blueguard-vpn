@@ -162,6 +162,12 @@ async function run() {
     await page.click('.nav-tab[data-tab="countries"]');
     await page.waitForSelector("#screen-countries.is-active");
 
+    // Verify pinned Optimal (WARP / Media) card renders
+    assert.equal(await page.locator("#optimal-warp-card").isVisible(), true, "Optimal WARP card must be visible");
+    const optimalText = (await page.textContent("#optimal-warp-card")) || "";
+    assert.match(optimalText, /Оптимальный \(WARP \/ Медиа\)/, `Unexpected optimal card text: ${optimalText}`);
+    assert.match(optimalText, /Медиа/, `Optimal card must include Медиа badge: ${optimalText}`);
+
     // Import real-format test configs
     await page.click("#open-import-btn");
     await page.waitForSelector("#import-modal:not([hidden])");
@@ -257,6 +263,28 @@ async function run() {
     await page.click("#toggle-ipv6");
     await page.click("#toggle-split");
     assert.equal(await page.locator("#split-editor").isVisible(), true, "Split tunneling editor must expand");
+
+    // Verify Instagram/Media optimization toggle (default ON)
+    assert.equal(await page.getAttribute("#toggle-instagram-opt", "aria-checked"), "true", "Instagram opt must default ON");
+    await page.click("#toggle-instagram-opt");
+    assert.equal(await page.getAttribute("#toggle-instagram-opt", "aria-checked"), "false", "Instagram opt should toggle OFF");
+    await page.click("#toggle-instagram-opt");
+    assert.equal(await page.getAttribute("#toggle-instagram-opt", "aria-checked"), "true", "Instagram opt should toggle back ON");
+
+    // Verify direct Instagram bypass toggle (default OFF) syncs Meta domains
+    assert.equal(await page.getAttribute("#toggle-instagram-direct", "aria-checked"), "false", "Instagram direct bypass must default OFF");
+    await page.click("#toggle-instagram-direct");
+    assert.equal(await page.getAttribute("#toggle-instagram-direct", "aria-checked"), "true", "Instagram direct bypass should toggle ON");
+    const domainsOn = (await page.inputValue("#split-domains-input")).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const domain of ["instagram.com", "cdninstagram.com", "fbcdn.net"]) {
+      assert.ok(domainsOn.includes(domain), `Expected ${domain} in split_excluded_domains when ON, got ${domainsOn.join(", ")}`);
+    }
+    await page.click("#toggle-instagram-direct");
+    assert.equal(await page.getAttribute("#toggle-instagram-direct", "aria-checked"), "false", "Instagram direct bypass should toggle OFF");
+    const domainsOff = (await page.inputValue("#split-domains-input")).split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    for (const domain of ["instagram.com", "cdninstagram.com", "fbcdn.net"]) {
+      assert.ok(!domainsOff.includes(domain), `Expected ${domain} removed when OFF, got ${domainsOff.join(", ")}`);
+    }
 
     await page.fill("#dns-primary-input", "https://dns.quad9.net/dns-query");
     await page.dispatchEvent("#dns-primary-input", "change");

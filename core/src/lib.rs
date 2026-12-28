@@ -1,5 +1,6 @@
 pub mod checker;
 pub mod db;
+pub mod dns_filter;
 pub mod fetcher;
 #[cfg(target_os = "ios")]
 pub mod ffi_ios;
@@ -10,6 +11,7 @@ pub mod metrics;
 pub mod models;
 pub mod tunnel;
 pub mod updater;
+pub mod warp;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use tokio::sync::mpsc;
 
 pub use crate::checker::NodeChecker;
 pub use crate::db::Database;
+pub use crate::dns_filter::{INSTAGRAM_ANDROID_PKG, INSTAGRAM_DOMAINS, MTU_FIXED, TCP_MSS_CLAMP};
 pub use crate::fetcher::{default_bootstrap_nodes, import_user_config, NodeFetcher};
 pub use crate::ios_engine::{
     parse_excluded_ipv4_routes, IosPacketEngine, IOS_EXT_MEMORY_LIMIT_MB, IOS_EXT_SOFT_WARN_MB,
@@ -30,6 +33,7 @@ pub use crate::models::{
 };
 pub use crate::tunnel::{TunnelManager, RECONNECT_DELAY, RECONNECT_DELAY_MS};
 pub use crate::updater::{PlatformAsset, UpdateError, UpdateState, VersionManifest};
+pub use crate::warp::{WarpProfile, CLOUDFLARE_WARP_REG_URL};
 
 pub struct BlueGuardEngine {
     db: Arc<Database>,
@@ -94,7 +98,7 @@ impl BlueGuardEngine {
             });
         }
 
-        let fetched = self.fetcher.fetch_all().await?;
+        let fetched = self.fetcher.fetch_all_with_db(&self.db).await?;
         let fetched_count = fetched.len();
         let _ = self.db.append_log(
             "INFO",
