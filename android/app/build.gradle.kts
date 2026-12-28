@@ -15,8 +15,8 @@ android {
         applicationId = "org.blueguard.vpn"
         minSdk = 26
         targetSdk = 35
-        versionCode = 21
-        versionName = "1.3.5"
+        versionCode = 22
+        versionName = "1.3.6"
 
         val versionJsonUrl = (System.getenv("BLUEGUARD_VERSION_JSON_URL")
             ?.takeIf { it.isNotBlank() }

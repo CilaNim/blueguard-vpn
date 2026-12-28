@@ -10,8 +10,8 @@
   };
 
   const FALLBACK_APP_VERSION = {
-    version_code: 21,
-    version_name: "1.3.5",
+    version_code: 22,
+    version_name: "1.3.6",
   };
 
   const INSTAGRAM_DOMAINS = ["instagram.com", "cdninstagram.com", "fbcdn.net"];
