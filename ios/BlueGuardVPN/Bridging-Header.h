@@ -1,0 +1,6 @@
+#ifndef BLUEGUARD_VPN_BRIDGING_HEADER_H
+#define BLUEGUARD_VPN_BRIDGING_HEADER_H
+
+#include "blueguard_core.h"
+
+#endif /* BLUEGUARD_VPN_BRIDGING_HEADER_H */

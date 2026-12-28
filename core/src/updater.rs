@@ -37,6 +37,8 @@ pub struct VersionManifest {
     pub android: Option<PlatformAsset>,
     #[serde(default)]
     pub windows: Option<PlatformAsset>,
+    #[serde(default)]
+    pub ios: Option<PlatformAsset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +192,10 @@ fn validate_manifest(
         let _ = validate_url(&asset.url, allow_loopback_http)?;
         let _ = parse_sha256_hex(&asset.sha256)?;
     }
+    if let Some(asset) = &manifest.ios {
+        let _ = validate_url(&asset.url, allow_loopback_http)?;
+        let _ = parse_sha256_hex(&asset.sha256)?;
+    }
     Ok(())
 }
 
@@ -205,6 +211,9 @@ pub fn parse_manifest(raw_json: &str) -> Result<VersionManifest, UpdateError> {
         let _ = parse_sha256_hex(&asset.sha256)?;
     }
     if let Some(asset) = &manifest.windows {
+        let _ = parse_sha256_hex(&asset.sha256)?;
+    }
+    if let Some(asset) = &manifest.ios {
         let _ = parse_sha256_hex(&asset.sha256)?;
     }
     Ok(manifest)
@@ -468,7 +477,8 @@ mod tests {
                 "version_name": "1.4.0",
                 "changelog": "Streaming updates",
                 "android": {{ "url": "https://pub-blueguard.r2.dev/app.apk", "sha256": "{valid_sha}" }},
-                "windows": {{ "url": "https://pub-blueguard.r2.dev/setup.exe", "sha256": "{}" }}
+                "windows": {{ "url": "https://pub-blueguard.r2.dev/setup.exe", "sha256": "{}" }},
+                "ios": {{ "url": "https://pub-blueguard.r2.dev/BlueGuardVPN.ipa", "sha256": "{valid_sha}" }}
             }}"#,
             valid_sha.to_ascii_uppercase()
         );
@@ -477,6 +487,7 @@ mod tests {
         assert_eq!(parsed.version_name, "1.4.0");
         assert!(parsed.android.is_some());
         assert!(parsed.windows.is_some());
+        assert!(parsed.ios.is_some());
 
         let minimal_json = r#"{"version_code": 21, "version_name": "1.3.5"}"#;
         let minimal = parse_manifest(minimal_json).unwrap();
@@ -484,6 +495,7 @@ mod tests {
         assert_eq!(minimal.changelog, "");
         assert!(minimal.android.is_none());
         assert!(minimal.windows.is_none());
+        assert!(minimal.ios.is_none());
 
         assert!(matches!(
             parse_manifest("{not json"),
@@ -503,6 +515,12 @@ mod tests {
         assert!(matches!(
             parse_manifest(&format!(
                 r#"{{"version_code": 21, "version_name": "1.3.5", "windows": {{"url": "https://example.com/a.exe", "sha256": "{non_hex}"}}}}"#
+            )),
+            Err(UpdateError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            parse_manifest(&format!(
+                r#"{{"version_code": 21, "version_name": "1.3.5", "ios": {{"url": "https://example.com/app.ipa", "sha256": "{non_hex}"}}}}"#
             )),
             Err(UpdateError::InvalidManifest(_))
         ));

@@ -1,0 +1,118 @@
+name: BlueGuardVPN
+options:
+  bundleIdPrefix: org.blueguard
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ARCHS: arm64
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+    ENABLE_BITCODE: NO
+    CLANG_ENABLE_MODULES: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+  configs:
+    Debug:
+      SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+      ONLY_ACTIVE_ARCH: YES
+    Release:
+      SWIFT_OPTIMIZATION_LEVEL: "-O"
+      ONLY_ACTIVE_ARCH: NO
+
+targets:
+  BlueGuardVPN:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: BlueGuardVPN
+        excludes:
+          - Info.plist
+          - BlueGuardVPN.entitlements
+          - Bridging-Header.h
+    settings:
+      base:
+        PRODUCT_NAME: BlueGuardVPN
+        PRODUCT_BUNDLE_IDENTIFIER: org.blueguard.vpn
+        INFOPLIST_FILE: BlueGuardVPN/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: BlueGuardVPN/BlueGuardVPN.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: BlueGuardVPN/Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../core/include
+        MARKETING_VERSION: "1.3.4"
+        CURRENT_PROJECT_VERSION: "20"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - framework: Frameworks/BlueGuardCore.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: libsqlite3.tbd
+      - sdk: libresolv.tbd
+      - target: PacketTunnelExtension
+        embed: true
+
+  PacketTunnelExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: PacketTunnelExtension
+        excludes:
+          - Info.plist
+          - PacketTunnelExtension.entitlements
+    settings:
+      base:
+        PRODUCT_NAME: PacketTunnelExtension
+        PRODUCT_BUNDLE_IDENTIFIER: org.blueguard.vpn.tunnel
+        INFOPLIST_FILE: PacketTunnelExtension/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: PacketTunnelExtension/PacketTunnelExtension.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: BlueGuardVPN/Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../core/include
+        MARKETING_VERSION: "1.3.4"
+        CURRENT_PROJECT_VERSION: "20"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        LD_RUNPATH_SEARCH_PATHS:
+          - $(inherited)
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    dependencies:
+      - framework: Frameworks/BlueGuardCore.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: libsqlite3.tbd
+      - sdk: libresolv.tbd
+
+schemes:
+  BlueGuardVPN:
+    build:
+      targets:
+        BlueGuardVPN: all
+        PacketTunnelExtension: all
+    run:
+      config: Debug
+    archive:
+      config: Release

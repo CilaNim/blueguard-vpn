@@ -1,0 +1,96 @@
+name: iOS Build
+
+on:
+  push:
+    paths:
+      - "ios/**"
+      - "core/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios:
+    name: Build iOS unsigned IPA (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build libblueguard_core.a (aarch64-apple-ios)
+        run: |
+          set -euo pipefail
+          cargo build --release --package blueguard-core --target aarch64-apple-ios --manifest-path core/Cargo.toml
+          test -f target/aarch64-apple-ios/release/libblueguard_core.a
+          ls -lh target/aarch64-apple-ios/release/libblueguard_core.a
+
+      - name: Create BlueGuardCore.xcframework
+        run: |
+          set -euo pipefail
+          rm -rf ios/Frameworks/BlueGuardCore.xcframework
+          mkdir -p ios/Frameworks
+          test -d core/include
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libblueguard_core.a \
+            -headers core/include \
+            -output ios/Frameworks/BlueGuardCore.xcframework
+          ls -la ios/Frameworks/BlueGuardCore.xcframework
+
+      - name: Install XcodeGen and generate Xcode project
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          test -d BlueGuardVPN.xcodeproj
+
+      - name: Build unsigned BlueGuardVPN.app (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/BlueGuardVPN.xcodeproj \
+            -scheme BlueGuardVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package and verify BlueGuardVPN.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/BlueGuardVPN.app"
+          test -d "$APP_PATH"
+          STAGE="$(mktemp -d)"
+          rm -rf dist-ios
+          mkdir -p dist-ios "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/BlueGuardVPN.app"
+          if [ ! -d "$STAGE/Payload/BlueGuardVPN.app/PlugIns/PacketTunnelExtension.appex" ]; then
+            echo "Missing PlugIns/PacketTunnelExtension.appex inside BlueGuardVPN.app" >&2
+            ls -la "$STAGE/Payload/BlueGuardVPN.app/PlugIns" >&2 || true
+            exit 1
+          fi
+          (cd "$STAGE" && zip -r -y "$GITHUB_WORKSPACE/dist-ios/BlueGuardVPN.ipa" Payload)
+          rm -rf "$STAGE"
+          test -s dist-ios/BlueGuardVPN.ipa
+          unzip -l dist-ios/BlueGuardVPN.ipa | grep -q "Payload/BlueGuardVPN.app/PlugIns/PacketTunnelExtension.appex/"
+          ls -lh dist-ios/BlueGuardVPN.ipa
+
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueguard-ios
+          path: dist-ios/BlueGuardVPN.ipa
+          if-no-files-found: error

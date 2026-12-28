@@ -59,12 +59,15 @@ jobs:
         run: |
           $installer = Get-ChildItem "target\release\bundle\nsis\*.exe" | Select-Object -First 1
           if (-not $installer) { throw "NSIS installer not found" }
-          Write-Host "Installer: $($installer.FullName) ($($installer.Length) bytes)"
+          New-Item -ItemType Directory -Force -Path "dist-win" | Out-Null
+          $distExe = (Resolve-Path "dist-win").Path + "\BlueGuardVPN.exe"
+          Copy-Item -LiteralPath $installer.FullName -Destination $distExe -Force
+          Write-Host "Installer: $($installer.FullName) -> $distExe ($((Get-Item -LiteralPath $distExe).Length) bytes)"
           $instDir = Join-Path $env:RUNNER_TEMP "blueguard-smoke"
           New-Item -ItemType Directory -Force -Path $instDir | Out-Null
-          $setupProc = Start-Process -FilePath $installer.FullName -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
+          $setupProc = Start-Process -FilePath $distExe -ArgumentList "/S", "/D=$instDir" -Wait -PassThru
           if ($setupProc.ExitCode -ne 0) { throw "Silent install exited with $($setupProc.ExitCode)" }
-          $exe = Get-ChildItem -Path $instDir -Filter "blueguard*.exe" -Recurse | Where-Object { $_.Name -notmatch "uninstall" } | Select-Object -First 1
+          $exe = Get-ChildItem -Path $instDir -Filter "*.exe" -Recurse | Where-Object { $_.Name -match "^(BlueGuardVPN|blueguard).*\.exe$" -and $_.Name -notmatch "uninstall" } | Select-Object -First 1
           $dll = Get-ChildItem -Path $instDir -Filter "wintun.dll" -Recurse | Select-Object -First 1
           if (-not $exe) { throw "Installed app executable not found under $instDir" }
           if (-not $dll) { throw "wintun.dll NOT bundled under $instDir" }
@@ -79,7 +82,7 @@ jobs:
           if ($app.HasExited) {
             Write-Host "STDOUT:"; Get-Content "$env:RUNNER_TEMP\win-stdout.log" -ErrorAction SilentlyContinue
             Write-Host "STDERR:"; Get-Content "$env:RUNNER_TEMP\win-stderr.log" -ErrorAction SilentlyContinue
-            throw "blueguard-desktop exited early with code $($app.ExitCode)"
+            throw "BlueGuardVPN exited early with code $($app.ExitCode)"
           }
           $wsMb = [math]::Round($app.WorkingSet64 / 1MB, 2)
           $privMb = [math]::Round($app.PrivateMemorySize64 / 1MB, 2)
@@ -93,7 +96,7 @@ jobs:
         with:
           name: blueguard-windows
           path: |
-            target/release/bundle/nsis/*.exe
+            dist-win/BlueGuardVPN.exe
             desktop/src-tauri/wintun.dll.sha256
           if-no-files-found: error
 
@@ -429,8 +432,13 @@ jobs:
       - name: Verify APK structure, manifest, ELF deps & v1+v2+v3 signature
         run: |
           set -euo pipefail
-          APK="$(find android/app/build/outputs/apk/release -name '*.apk' | head -n 1)"
-          test -n "$APK"
+          APK_DIR="android/app/build/outputs/apk/release"
+          APK="${APK_DIR}/BlueGuardVPN.apk"
+          if [ ! -f "$APK" ]; then
+            echo "Expected ${APK}, but it was not found. Contents of ${APK_DIR}:" >&2
+            ls -la "$APK_DIR" >&2 || true
+            exit 1
+          fi
           echo "APK: $APK ($(stat -c%s "$APK") bytes)"
           echo "--- unzip -l lib/ ---"
           unzip -l "$APK" "lib/*"
@@ -468,12 +476,95 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: blueguard-android
-          path: android/app/build/outputs/apk/release/*.apk
+          path: android/app/build/outputs/apk/release/BlueGuardVPN.apk
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS unsigned IPA (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build libblueguard_core.a (aarch64-apple-ios)
+        run: |
+          set -euo pipefail
+          cargo build --release --package blueguard-core --target aarch64-apple-ios --manifest-path core/Cargo.toml
+          test -f target/aarch64-apple-ios/release/libblueguard_core.a
+          ls -lh target/aarch64-apple-ios/release/libblueguard_core.a
+
+      - name: Create BlueGuardCore.xcframework
+        run: |
+          set -euo pipefail
+          rm -rf ios/Frameworks/BlueGuardCore.xcframework
+          mkdir -p ios/Frameworks
+          test -d core/include
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libblueguard_core.a \
+            -headers core/include \
+            -output ios/Frameworks/BlueGuardCore.xcframework
+          ls -la ios/Frameworks/BlueGuardCore.xcframework
+
+      - name: Install XcodeGen and generate Xcode project
+        working-directory: ios
+        run: |
+          set -euo pipefail
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          test -d BlueGuardVPN.xcodeproj
+
+      - name: Build unsigned BlueGuardVPN.app (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios/BlueGuardVPN.xcodeproj \
+            -scheme BlueGuardVPN \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package and verify BlueGuardVPN.ipa
+        run: |
+          set -euo pipefail
+          APP_PATH="ios/build/Build/Products/Release-iphoneos/BlueGuardVPN.app"
+          test -d "$APP_PATH"
+          STAGE="$(mktemp -d)"
+          rm -rf dist-ios
+          mkdir -p dist-ios "$STAGE/Payload"
+          cp -R "$APP_PATH" "$STAGE/Payload/BlueGuardVPN.app"
+          if [ ! -d "$STAGE/Payload/BlueGuardVPN.app/PlugIns/PacketTunnelExtension.appex" ]; then
+            echo "Missing PlugIns/PacketTunnelExtension.appex inside BlueGuardVPN.app" >&2
+            ls -la "$STAGE/Payload/BlueGuardVPN.app/PlugIns" >&2 || true
+            exit 1
+          fi
+          (cd "$STAGE" && zip -r -y "$GITHUB_WORKSPACE/dist-ios/BlueGuardVPN.ipa" Payload)
+          rm -rf "$STAGE"
+          test -s dist-ios/BlueGuardVPN.ipa
+          unzip -l dist-ios/BlueGuardVPN.ipa | grep -q "Payload/BlueGuardVPN.app/PlugIns/PacketTunnelExtension.appex/"
+          ls -lh dist-ios/BlueGuardVPN.ipa
+
+      - name: Upload iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueguard-ios
+          path: dist-ios/BlueGuardVPN.ipa
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-android]
+    needs: [build-windows, build-android, build-ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -514,14 +605,12 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           SHORT_SHA="${GITHUB_SHA::7}"
           REL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
-          APK_FILE="$(find dist -maxdepth 1 -type f -name '*.apk' | head -n 1)"
-          EXE_FILE="$(find dist -maxdepth 1 -type f -name '*.exe' | head -n 1)"
           if [ -f "RELEASE_NOTES.md" ]; then
             NOTES="$(cat RELEASE_NOTES.md)"
           else
             NOTES="$(git log -1 --pretty=%B)"
           fi
-          MSG="$(printf 'BlueGuard VPN %s (%s)\nСборка Windows + Android готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$SHORT_SHA" "$NOTES" "$REL_URL")"
+          MSG="$(printf 'BlueGuardVPN %s (%s)\nСборка Windows + Android + iOS готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$SHORT_SHA" "$NOTES" "$REL_URL")"
 
           curl -fsSL --connect-timeout 20 --max-time 60 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
@@ -529,7 +618,7 @@ jobs:
             --data-urlencode "disable_web_page_preview=true" >/dev/null
 
           cd dist
-          for NAME in *.apk *.exe; do
+          for NAME in BlueGuardVPN.apk BlueGuardVPN.exe BlueGuardVPN.ipa; do
             if [ -f "$NAME" ]; then
               chmod a+r "$NAME" || true
               SIZE_BYTES="$(stat -c%s "$NAME")"
@@ -538,7 +627,7 @@ jobs:
                 curl -sS --connect-timeout 20 --max-time 120 --fail-with-body -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                   --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
                   -F "document=@${NAME}" \
-                  --form-string "caption=BlueGuard VPN ${TAG} — ${NAME}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('OK' if d.get('ok') else d, 'message_id=', d.get('result',{}).get('message_id'))"
+                  --form-string "caption=BlueGuardVPN ${TAG} — ${NAME}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('OK' if d.get('ok') else d, 'message_id=', d.get('result',{}).get('message_id'))"
               else
                 echo "Skipping $NAME ($SIZE_BYTES bytes > 48 MB Telegram Bot API limit); download from $REL_URL"
               fi

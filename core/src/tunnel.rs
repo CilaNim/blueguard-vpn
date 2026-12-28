@@ -26,6 +26,9 @@ const CONNECT_TIMEOUT_SECS: u64 = 5;
 const IP_CHECK_TIMEOUT_SECS: u64 = 4;
 const DEFAULT_WG_MTU: u16 = 1280;
 
+pub const RECONNECT_DELAY_MS: u64 = 3_000;
+pub const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+
 pub fn is_dry_run_mode() -> bool {
     std::env::var("BLUEGUARD_DRY_RUN")
         .map(|v| {
@@ -175,7 +178,7 @@ pub fn parse_wireguard_config(raw: &str) -> Result<WireGuardConfig, CoreError> {
     })
 }
 
-fn build_boringtun(cfg: &WireGuardConfig) -> Tunn {
+pub(crate) fn build_boringtun(cfg: &WireGuardConfig) -> Tunn {
     let secret = StaticSecret::from(cfg.private_key);
     let peer_pub = PublicKey::from(cfg.peer_public_key);
     let index: u32 = rand::random();
@@ -1979,6 +1982,14 @@ mod tests {
         format!(
             "[Interface]\nPrivateKey = {priv_b64}\nAddress = 172.16.0.2/32, fd01::2/128\nDNS = 1.1.1.1\nMTU = 1360\n\n[Peer]\nPublicKey = {pub_b64}\nPresharedKey = {psk_b64}\nEndpoint = 198.51.100.10:51820\nAllowedIPs = 0.0.0.0/0, ::/0\nPersistentKeepalive = 25\n"
         )
+    }
+
+    #[test]
+    fn reconnect_delay_is_three_seconds() {
+        assert_eq!(RECONNECT_DELAY, Duration::from_secs(3));
+        assert_eq!(RECONNECT_DELAY_MS, 3_000);
+        assert_eq!(RECONNECT_DELAY.as_millis(), u128::from(RECONNECT_DELAY_MS));
+        assert_ne!(RECONNECT_DELAY, Duration::from_secs(30));
     }
 
     #[test]

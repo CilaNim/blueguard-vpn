@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    Отправка локально собранного APK / EXE BlueGuard VPN в Telegram-бот или канал.
+    Отправка локально собранного APK / EXE / IPA BlueGuardVPN в Telegram-бот или канал.
 .DESCRIPTION
     Использует встроенный в Windows 10/11 curl.exe (без сторонних зависимостей).
     Токен и ID чата берутся из переменных окружения TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID
@@ -8,14 +8,14 @@
 .EXAMPLE
     $env:TELEGRAM_BOT_TOKEN = "123456:ABC..."
     $env:TELEGRAM_CHAT_ID   = "-1001234567890"
-    .\scripts\send_telegram.ps1 -File "android\app\build\outputs\apk\release\app-release.apk" -Caption "BlueGuard VPN test"
+    .\scripts\send_telegram.ps1 -File "android\app\build\outputs\apk\release\BlueGuardVPN.apk" -Caption "BlueGuardVPN test"
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$File,
 
-    [string]$Caption = "BlueGuard VPN — свежая локальная сборка",
+    [string]$Caption = "BlueGuardVPN — свежая локальная сборка",
 
     [string]$NotesFile = "RELEASE_NOTES.md",
 

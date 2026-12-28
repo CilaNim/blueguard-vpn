@@ -1,3 +1,5 @@
+import com.android.build.gradle.internal.api.BaseVariantOutputImpl
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -105,6 +107,18 @@ android {
         warningsAsErrors = false
         disable += setOf("MissingTranslation")
     }
+
+    applicationVariants.configureEach {
+        if (buildType.name == "release") {
+            outputs.configureEach {
+                (this as BaseVariantOutputImpl).outputFileName = "BlueGuardVPN.apk"
+            }
+        }
+    }
+}
+
+base {
+    archivesName.set("BlueGuardVPN")
 }
 
 dependencies {

@@ -1,6 +1,6 @@
 # Настройка автообновлений через Cloudflare R2
 
-Клиенты BlueGuard VPN проверяют обновления по HTTPS через `version.json`, скачивают сборку потоком и сверяют SHA-256 до замены или установки файла.
+Клиенты BlueGuardVPN проверяют обновления по HTTPS через `version.json`, скачивают сборку потоком и сверяют SHA-256 до замены или установки файла.
 
 ## 1. Установите Wrangler и авторизуйтесь
 
@@ -39,11 +39,11 @@ BLUEGUARD_VERSION_JSON_URL=https://pub-xxxx.r2.dev/version.json
 - Условие: `URI Path` `equals` `/version.json`
 - Действие: `Bypass cache`
 
-Версионированные бинарники в `releases/v<version>/` отдаются с `Cache-Control: public, max-age=31536000, immutable`, поэтому их можно кешировать без риска отдать старый файл.
+Версионированные бинарники в `releases/v<version>/` (`BlueGuardVPN.apk`, `BlueGuardVPN.exe`, `BlueGuardVPN.ipa`) отдаются с `Cache-Control: public, max-age=31536000, immutable` и `Content-Disposition: attachment; filename="BlueGuardVPN.<ext>"`, поэтому их можно кешировать без риска отдать старый файл.
 
 ## 5. Опубликуйте релиз
 
-Скрипты сначала загружают APK и EXE, и только после этого обновляют `version.json`. Перед реальной выгрузкой можно проверить JSON и хеши флагом `-DryRun` / `--dry-run`.
+Скрипты сначала загружают `BlueGuardVPN.apk`, `BlueGuardVPN.exe` и (если передан) `BlueGuardVPN.ipa`, и только после этого обновляют `version.json`. Если IPA не передан, поле `ios` в `version.json` записывается как `null`. Перед реальной выгрузкой можно проверить JSON и хеши флагом `-DryRun` / `--dry-run`.
 
 Windows (PowerShell 5.1+):
 
@@ -52,8 +52,9 @@ Windows (PowerShell 5.1+):
     -VersionCode 2 `
     -VersionName "1.0.1" `
     -Changelog "Исправлен переподключатель и ускорена проверка узлов" `
-    -ApkPath "android\app\build\outputs\apk\release\app-release.apk" `
-    -ExePath "target\release\bundle\nsis\BlueGuard VPN_1.0.1_x64-setup.exe" `
+    -ApkPath "android\app\build\outputs\apk\release\BlueGuardVPN.apk" `
+    -ExePath "dist-win\BlueGuardVPN.exe" `
+    -IpaPath "dist-ios\BlueGuardVPN.ipa" `
     -Bucket "blueguard-releases" `
     -PublicUrl "https://pub-xxxx.r2.dev"
 ```
@@ -65,8 +66,9 @@ Linux / macOS (Bash):
   --version-code 2 \
   --version-name "1.0.1" \
   --changelog "Исправлен переподключатель и ускорена проверка узлов" \
-  --apk "android/app/build/outputs/apk/release/app-release.apk" \
-  --exe "target/release/bundle/nsis/BlueGuard VPN_1.0.1_x64-setup.exe" \
+  --apk "android/app/build/outputs/apk/release/BlueGuardVPN.apk" \
+  --exe "dist-win/BlueGuardVPN.exe" \
+  --ipa "dist-ios/BlueGuardVPN.ipa" \
   --bucket "blueguard-releases" \
   --public-url "https://pub-xxxx.r2.dev"
 ```
@@ -79,12 +81,16 @@ Linux / macOS (Bash):
   "version_name": "1.0.1",
   "changelog": "Исправлен переподключатель и ускорена проверка узлов",
   "android": {
-    "url": "https://pub-xxxx.r2.dev/releases/v1.0.1/blueguard-vpn-v1.0.1-arm64-v8a.apk",
+    "url": "https://pub-xxxx.r2.dev/releases/v1.0.1/BlueGuardVPN.apk",
     "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   },
   "windows": {
-    "url": "https://pub-xxxx.r2.dev/releases/v1.0.1/blueguard-vpn-v1.0.1-win-x64.exe",
+    "url": "https://pub-xxxx.r2.dev/releases/v1.0.1/BlueGuardVPN.exe",
     "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  },
+  "ios": {
+    "url": "https://pub-xxxx.r2.dev/releases/v1.0.1/BlueGuardVPN.ipa",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 }
 ```

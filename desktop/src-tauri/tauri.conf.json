@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "BlueGuard VPN",
+  "productName": "BlueGuardVPN",
   "version": "1.0.0",
   "identifier": "org.blueguard.vpn",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "BlueGuard VPN",
+        "title": "BlueGuardVPN",
         "width": 420,
         "height": 680,
         "minWidth": 380,
@@ -35,7 +35,7 @@
       "icons/128x128@2x.png",
       "icons/icon.ico"
     ],
-    "shortDescription": "BlueGuard VPN — лёгкий и открытый VPN-клиент",
-    "longDescription": "Локальный VPN-клиент BlueGuard с поддержкой WireGuard, VLESS, Shadowsocks и OpenVPN, без рекламы и телеметрии."
+    "shortDescription": "BlueGuardVPN — лёгкий и открытый VPN-клиент",
+    "longDescription": "Локальный VPN-клиент BlueGuardVPN с поддержкой WireGuard, VLESS, Shadowsocks и OpenVPN, без рекламы и телеметрии."
   }
 }

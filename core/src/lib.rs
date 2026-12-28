@@ -1,6 +1,9 @@
 pub mod checker;
 pub mod db;
 pub mod fetcher;
+#[cfg(target_os = "ios")]
+pub mod ffi_ios;
+pub mod ios_engine;
 #[cfg(target_os = "android")]
 pub mod jni_bridge;
 pub mod metrics;
@@ -17,12 +20,15 @@ use tokio::sync::mpsc;
 pub use crate::checker::NodeChecker;
 pub use crate::db::Database;
 pub use crate::fetcher::{default_bootstrap_nodes, import_user_config, NodeFetcher};
+pub use crate::ios_engine::{
+    parse_excluded_ipv4_routes, IosPacketEngine, IOS_EXT_MEMORY_LIMIT_MB, IOS_EXT_SOFT_WARN_MB,
+};
 pub use crate::metrics::{current_rss_mb, TrafficCounters};
 pub use crate::models::{
     AppSettings, CoreError, DnsProtocol, LogEntry, ProtocolKind, RefreshProgress, ServerNode,
     TunnelSnapshot, TunnelStatus,
 };
-pub use crate::tunnel::TunnelManager;
+pub use crate::tunnel::{TunnelManager, RECONNECT_DELAY, RECONNECT_DELAY_MS};
 pub use crate::updater::{PlatformAsset, UpdateError, UpdateState, VersionManifest};
 
 pub struct BlueGuardEngine {

@@ -163,6 +163,16 @@ class BlueGuardVpnService : VpnService() {
                 return START_STICKY
             }
 
+            ACTION_RELOAD_SPLIT -> {
+                val hasActiveTunnel = !userDisconnectRequested &&
+                    !activeServerId.isNullOrBlank() &&
+                    activeJob?.isActive == true
+                if (hasActiveTunnel && ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) {
+                    networkChangePending.set(true)
+                }
+                return if (hasActiveTunnel) START_STICKY else START_NOT_STICKY
+            }
+
             else -> {
                 val savedId = activeServerId ?: loadPersistedActiveServerId()
                 if (!userDisconnectRequested && !savedId.isNullOrBlank()) {
@@ -226,9 +236,13 @@ class BlueGuardVpnService : VpnService() {
     }
 
     private suspend fun runPersistentVpnLoop(serverId: String) {
-        var backoffMs = 1500L
         while (serviceScope.isActive && !userDisconnectRequested) {
             try {
+                if (!ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) {
+                    delay(ReconnectPolicy.RECONNECT_DELAY_MS)
+                    continue
+                }
+
                 val dbFile = File(filesDir, "blueguard.db")
                 NativeBridge.initEngine(dbFile.absolutePath)
 
@@ -242,7 +256,7 @@ class BlueGuardVpnService : VpnService() {
                 val settings = loadSettings()
                 VpnRuntimeState.setConnecting(node)
                 updateNotification(
-                    title = "BlueGuard · ${node.countryName}",
+                    title = "BlueGuardVPN · ${node.countryName}",
                     text = getString(R.string.vpn_notification_connecting)
                 )
 
@@ -258,17 +272,18 @@ class BlueGuardVpnService : VpnService() {
                         }
                         VpnRuntimeState.setError(msg)
                         updateNotification(
-                            title = "BlueGuard · ${node.countryName}",
+                            title = "BlueGuardVPN · ${node.countryName}",
                             text = msg.take(120)
                         )
-                        delay(backoffMs)
-                        backoffMs = (backoffMs * 2).coerceAtMost(8000L)
+                        val delayMs = ReconnectPolicy.nextReconnectDelayMs(
+                            pausedForPayment,
+                            userDisconnectRequested
+                        ) ?: break
+                        delay(delayMs)
                         continue
                     }
 
                     StartResult.Success -> {
-                        // Reset backoff once tunnel is up and forwarding packets
-                        backoffMs = 1500L
                         networkChangePending.set(false)
                         registerNetworkCallback()
                         val outcome = monitorActiveTunnel(node)
@@ -279,14 +294,18 @@ class BlueGuardVpnService : VpnService() {
 
                         when (outcome) {
                             MonitorOutcome.RESUMED_FROM_PAYMENT -> {
-                                // Engines were already stopped on payment pause — skip double stop & backoff
-                                delay(150L)
+                                // Engines were already stopped on payment pause — wait fixed 3s before restoring
+                                val delayMs = ReconnectPolicy.nextReconnectDelayMs(
+                                    pausedForPayment,
+                                    userDisconnectRequested
+                                ) ?: break
+                                delay(delayMs)
                             }
 
                             MonitorOutcome.NETWORK_CHANGED -> {
                                 VpnRuntimeState.setReconnecting(node, "Смена сети — переподключение...")
                                 updateNotification(
-                                    title = "BlueGuard · ${node.countryName}",
+                                    title = "BlueGuardVPN · ${node.countryName}",
                                     text = "Смена сети — переподключение..."
                                 )
                                 stopAllEngines()
@@ -296,12 +315,15 @@ class BlueGuardVpnService : VpnService() {
                             MonitorOutcome.PROCESS_DIED -> {
                                 VpnRuntimeState.setReconnecting(node, "Связь прервана — переподключение...")
                                 updateNotification(
-                                    title = "BlueGuard · ${node.countryName}",
+                                    title = "BlueGuardVPN · ${node.countryName}",
                                     text = "Переподключение..."
                                 )
                                 stopAllEngines()
-                                delay(backoffMs)
-                                backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
+                                val delayMs = ReconnectPolicy.nextReconnectDelayMs(
+                                    pausedForPayment,
+                                    userDisconnectRequested
+                                ) ?: break
+                                delay(delayMs)
                             }
 
                             MonitorOutcome.STOPPED -> break
@@ -321,8 +343,11 @@ class BlueGuardVpnService : VpnService() {
                     text = "Ошибка: $errText"
                 )
                 stopAllEngines()
-                delay(backoffMs)
-                backoffMs = (backoffMs * 2).coerceAtMost(10_000L)
+                val delayMs = ReconnectPolicy.nextReconnectDelayMs(
+                    pausedForPayment,
+                    userDisconnectRequested
+                ) ?: break
+                delay(delayMs)
             }
         }
     }
@@ -537,7 +562,7 @@ class BlueGuardVpnService : VpnService() {
 
     private fun establishTunInterface(settings: AppSettings): ParcelFileDescriptor? {
         val builder = Builder()
-            .setSession("BlueGuard VPN")
+            .setSession("BlueGuardVPN")
             .setMtu(TUN_MTU)
             .addAddress(TUN_IPV4_ADDR, TUN_IPV4_PREFIX)
             .addRoute("0.0.0.0", 0)
@@ -566,13 +591,13 @@ class BlueGuardVpnService : VpnService() {
         } catch (_: PackageManager.NameNotFoundException) {
         }
 
+        // Exclude user split-tunnel apps and selected banking/payment/bonus apps (deduplicated).
+        val excludedApps = linkedSetOf<String>()
         if (settings.splitTunneling) {
-            applySplitTunneling(builder, settings.splitExcludedApps)
+            excludedApps.addAll(settings.splitExcludedApps)
         }
-
-        // Always exclude KG banking, Tulpar transit, wallet, and store bonus/loyalty apps
-        // so payments work directly with zero latency and no VPN anti-fraud blocks.
-        applySplitTunneling(builder, PaymentApps.findInstalledPaymentPackages(this).toList())
+        excludedApps.addAll(PaymentApps.getSelectedBypassApps(this))
+        applySplitTunneling(builder, excludedApps.toList())
 
         val pfd = builder.establish()
         if (pfd != null) {
@@ -600,7 +625,7 @@ class BlueGuardVpnService : VpnService() {
             uptimeSecs = 0L
         )
         updateNotification(
-            title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
+            title = "BlueGuardVPN · ${node.countryName} (${node.protocol.wireName})",
             text = "Защищено · ↑ 0 Б/с  ↓ 0 Б/с"
         )
 
@@ -632,12 +657,12 @@ class BlueGuardVpnService : VpnService() {
                             "Proxy probe failed — retrying once with direct encrypted AdGuard DoH (94.140.14.14)"
                         )
                         updateNotification(
-                            title = "BlueGuard · ${node.countryName}",
+                            title = "BlueGuardVPN · ${node.countryName}",
                             text = "Переключение DNS на прямой защищённый DoH..."
                         )
                     } else {
                         updateNotification(
-                            title = "BlueGuard · ${node.countryName} (слабый отклик)",
+                            title = "BlueGuardVPN · ${node.countryName} (слабый отклик)",
                             text = probe.summary.take(120)
                         )
                     }
@@ -678,7 +703,7 @@ class BlueGuardVpnService : VpnService() {
                         stopAllEngines()
                         VpnRuntimeState.setReconnecting(node, "Пауза: $appName")
                         updateNotification(
-                            title = "BlueGuard · Пауза ($appName)",
+                            title = "BlueGuardVPN · Пауза ($appName)",
                             text = "VPN отключён на время работы выбранного приложения"
                         )
                     }
@@ -688,7 +713,7 @@ class BlueGuardVpnService : VpnService() {
                     pausedForPaymentPkg = null
                     pausedForPayment = false
                     updateNotification(
-                        title = "BlueGuard · ${node.countryName}",
+                        title = "BlueGuardVPN · ${node.countryName}",
                         text = "Возобновление VPN..."
                     )
                     return MonitorOutcome.RESUMED_FROM_PAYMENT
@@ -765,7 +790,7 @@ class BlueGuardVpnService : VpnService() {
                 if (nextText != lastNotifText) {
                     lastNotifText = nextText
                     updateNotification(
-                        title = "BlueGuard · ${node.countryName} (${node.protocol.wireName})",
+                        title = "BlueGuardVPN · ${node.countryName} (${node.protocol.wireName})",
                         text = nextText
                     )
                 }
@@ -1100,7 +1125,7 @@ class BlueGuardVpnService : VpnService() {
     }
 
     private fun evaluateUnderlyingNetworkChange(cm: ConnectivityManager, lostTriggered: Boolean) {
-        if (userDisconnectRequested || activeServerId == null || pausedForPayment) return
+        if (activeServerId == null || !ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) return
         val previous = currentUnderlyingNetwork
         val wasLost = networkWasLost
         val best = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, previous)
@@ -1110,7 +1135,7 @@ class BlueGuardVpnService : VpnService() {
             reconnectDebounceJob?.cancel()
             reconnectDebounceJob = serviceScope.launch {
                 delay(NETWORK_LOST_DEBOUNCE_MS)
-                if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+                if (activeServerId == null || !ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) return@launch
                 val node = activeNode ?: return@launch
                 val recheck = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, currentUnderlyingNetwork)
                 if (recheck != null) {
@@ -1119,7 +1144,7 @@ class BlueGuardVpnService : VpnService() {
                         currentUnderlyingNetwork = recheck
                         networkChangePending.set(true)
                         updateNotification(
-                            title = "BlueGuard · ${node.countryName}",
+                            title = "BlueGuardVPN · ${node.countryName}",
                             text = "Смена сети — переподключение..."
                         )
                     }
@@ -1128,7 +1153,7 @@ class BlueGuardVpnService : VpnService() {
                     networkWasLost = true
                     VpnRuntimeState.setReconnecting(node, "Ожидание сети...")
                     updateNotification(
-                        title = "BlueGuard · ${node.countryName}",
+                        title = "BlueGuardVPN · ${node.countryName}",
                         text = "Ожидание сети..."
                     )
                 }
@@ -1151,7 +1176,7 @@ class BlueGuardVpnService : VpnService() {
         val debounceMs = if (lostTriggered) NETWORK_LOST_DEBOUNCE_MS else NETWORK_DEBOUNCE_MS
         reconnectDebounceJob = serviceScope.launch {
             delay(debounceMs)
-            if (userDisconnectRequested || activeServerId == null || pausedForPayment) return@launch
+            if (activeServerId == null || !ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) return@launch
             val node = activeNode ?: return@launch
             val settled = pickBestPhysicalNetwork(cm, availablePhysicalNetworks, currentUnderlyingNetwork)
                 ?: return@launch
@@ -1161,7 +1186,7 @@ class BlueGuardVpnService : VpnService() {
             currentUnderlyingNetwork = settled
             networkChangePending.set(true)
             updateNotification(
-                title = "BlueGuard · ${node.countryName}",
+                title = "BlueGuardVPN · ${node.countryName}",
                 text = if (currentlyLost) {
                     "Сеть восстановлена — переподключение..."
                 } else {
@@ -1339,6 +1364,7 @@ class BlueGuardVpnService : VpnService() {
     companion object {
         const val ACTION_CONNECT = "org.blueguard.vpn.action.CONNECT"
         const val ACTION_DISCONNECT = "org.blueguard.vpn.action.DISCONNECT"
+        const val ACTION_RELOAD_SPLIT = "org.blueguard.vpn.action.RELOAD_SPLIT"
         const val EXTRA_SERVER_ID = "server_id"
 
         private const val PREFS_NAME = "blueguard_vpn_state"

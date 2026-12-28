@@ -1,6 +1,7 @@
 package org.blueguard.vpn.ui
 
 import android.content.Context
+import android.content.Intent
 import android.os.Debug
 import androidx.annotation.Keep
 import androidx.lifecycle.ViewModel
@@ -34,6 +35,7 @@ import org.blueguard.vpn.core.UpdateProgressCallback
 import org.blueguard.vpn.core.UpdateState
 import org.blueguard.vpn.core.VersionManifest
 import org.blueguard.vpn.core.extractNativeError
+import org.blueguard.vpn.vpn.BlueGuardVpnService
 import org.blueguard.vpn.vpn.VpnDiagnostics
 import org.blueguard.vpn.vpn.VpnRuntimeState
 import java.io.File
@@ -614,6 +616,22 @@ class VpnViewModel : ViewModel() {
             )
         }
         _uiState.update { it.copy(infoMessage = "Список исключений обновлён") }
+    }
+
+    fun reloadActiveSplitTunnel(context: Context) {
+        val status = VpnRuntimeState.state.value.status
+        val isActive = status is TunnelStatus.Connected ||
+            status is TunnelStatus.Connecting ||
+            status is TunnelStatus.Reconnecting
+        if (!isActive) return
+        val appContext = context.applicationContext
+        val intent = Intent(appContext, BlueGuardVpnService::class.java).apply {
+            action = BlueGuardVpnService.ACTION_RELOAD_SPLIT
+        }
+        try {
+            appContext.startService(intent)
+        } catch (_: Throwable) {
+        }
     }
 
     fun exportLogs(context: android.content.Context? = null) {

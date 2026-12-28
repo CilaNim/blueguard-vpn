@@ -1,7 +1,7 @@
 # BlueGuard VPN — persistent memory
 
 ## Architecture
-- Monorepo: `core/` (Rust 2021 `blueguard-core`), `desktop/` (Tauri v2 + offline HTML/CSS/JS), `android/` (Kotlin 2.0 + Compose Material 3 + `VpnService`), `.github/workflows/`, `scripts/`, `docs/`.
+- Monorepo: `core/` (Rust 2021 `blueguard-core`), `desktop/` (Tauri v2 + offline HTML/CSS/JS), `android/` (Kotlin 2.0 + Compose Material 3 + `VpnService`), `ios/` (Swift + `NEPacketTunnelProvider` + XcodeGen), `.github/workflows/`, `scripts/`, `docs/`.
 - Single core crate compiled as `rlib`, `cdylib`, `staticlib`. Desktop links via Cargo path dep; Android loads `libblueguard_core.so` (`arm64-v8a`) over JNI (`org.blueguard.vpn.core.NativeBridge`).
 - Protocols: `WG` (boringtun + x25519-dalek), `VLESS` (v0 TCP), `SS` (SIP002 + legacy), `OVPN` (VPNGate CSV + Base64 `.ovpn`).
 - Storage: local SQLite WAL (`PRAGMA journal_mode=WAL; synchronous=NORMAL; cache_size=-2000; temp_store=MEMORY`), bounded `local_logs` (5000 rows).
@@ -20,6 +20,12 @@
 - Desktop active window: `25–38 MB`
 - Desktop tray idle: `12–18 MB`
 - Android active service + UI: `35–55 MB`
+- iOS `PacketTunnelExtension`: `< 50 MB` (`current_thread` Tokio runtime)
+
+## Reconnect Policy & Unified Artifacts (ADR-010)
+- Auto-reconnect policy: `3s` reconnect backoff on tunnel drop.
+- Unified binary & release artifact naming: `BlueGuardVPN` across all platforms (`BlueGuardVPN.apk`, `BlueGuardVPN.exe`, unsigned arm64 `BlueGuardVPN.ipa`).
+- iOS CI (`.github/workflows/ios.yml` + `build-ios` in `release.yml`): `macos-latest` builds `libblueguard_core.a` (`aarch64-apple-ios`), packages `ios/Frameworks/BlueGuardCore.xcframework`, runs `xcodegen generate`, builds unsigned `BlueGuardVPN.app`, zips `Payload/BlueGuardVPN.app` to `BlueGuardVPN.ipa`, and verifies `PlugIns/PacketTunnelExtension.appex`.
 
 ## Cargo Release Profile
 - `opt-level = "z"`
@@ -39,8 +45,9 @@
 
 ## Auto-Updater (Cloudflare R2)
 - Manifest URL: `BLUEGUARD_VERSION_JSON_URL` (default `https://pub-blueguard.r2.dev/version.json`), served with `no-cache, no-store, must-revalidate` and Cloudflare Cache Rule bypass for `/version.json`.
-- Versioned immutable objects: `releases/v<name>/blueguard-vpn-v<name>-arm64-v8a.apk` and `releases/v<name>/blueguard-vpn-v<name>-win-x64.exe` (`Cache-Control: public, max-age=31536000, immutable`).
-- Release scripts: `scripts/publish_r2.ps1` (PS 5.1+, UTF-8 no BOM) and `scripts/publish_r2.sh` (Bash, LF, `jq` or `python3`), uploading binaries before `version.json`.
+- Versioned immutable objects: `releases/v<name>/BlueGuardVPN.apk`, `releases/v<name>/BlueGuardVPN.exe`, and optional `releases/v<name>/BlueGuardVPN.ipa` (`Cache-Control: public, max-age=31536000, immutable`, `Content-Disposition: attachment; filename="BlueGuardVPN.<ext>"`).
+- `version.json` includes `ios: { url, sha256 }` when `-IpaPath`/`--ipa` is provided, or `ios: null` when omitted.
+- Release scripts: `scripts/publish_r2.ps1` (PS 5.1+, UTF-8 no BOM, pure ASCII) and `scripts/publish_r2.sh` (Bash, LF, `jq` or `python3`), uploading binaries before `version.json`.
 - Setup guide: `docs/R2_UPDATER_SETUP.md`.
 - Core streams via `reqwest` (`rustls-tls`, zero OpenSSL), verifies constant-time SHA-256 before atomic rename.
 

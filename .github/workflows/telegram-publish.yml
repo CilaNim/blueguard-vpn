@@ -45,7 +45,7 @@ jobs:
           else
             NOTES=""
           fi
-          MSG="$(printf 'BlueGuard VPN %s\nСборка Windows + Android готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$NOTES" "$REL_URL")"
+          MSG="$(printf 'BlueGuardVPN %s\nСборка Windows + Android + iOS готова.\n\n%s\n\nСтраница релиза: %s' "$TAG" "$NOTES" "$REL_URL")"
           curl -fsSL --connect-timeout 20 --max-time 60 --fail-with-body -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=${MSG}" \
@@ -53,7 +53,7 @@ jobs:
           echo "Text message sent to Telegram."
 
           cd dist
-          for NAME in *.apk *.exe; do
+          for NAME in *.apk *.exe *.ipa; do
             if [ -f "$NAME" ]; then
               chmod a+r "$NAME" || true
               SIZE_BYTES="$(stat -c%s "$NAME")"
@@ -62,7 +62,7 @@ jobs:
                 curl -sS --connect-timeout 20 --max-time 120 --fail-with-body -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
                   --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
                   -F "document=@${NAME}" \
-                  --form-string "caption=BlueGuard VPN ${TAG} — ${NAME}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('OK' if d.get('ok') else d, 'message_id=', d.get('result',{}).get('message_id'))"
+                  --form-string "caption=BlueGuardVPN ${TAG} — ${NAME}" | python3 -c "import sys,json; d=json.load(sys.stdin); print('OK' if d.get('ok') else d, 'message_id=', d.get('result',{}).get('message_id'))"
               else
                 echo "Skipping $NAME ($SIZE_BYTES bytes > 48 MB limit)"
               fi

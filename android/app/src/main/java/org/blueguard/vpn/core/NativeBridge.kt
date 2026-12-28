@@ -221,7 +221,8 @@ data class VersionManifest(
     @SerialName("version_name") val versionName: String,
     val changelog: String = "",
     val android: PlatformAsset? = null,
-    val windows: PlatformAsset? = null
+    val windows: PlatformAsset? = null,
+    val ios: PlatformAsset? = null
 )
 
 @Serializable

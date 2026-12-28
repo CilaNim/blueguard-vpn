@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BlueGuard VPN</string>
+    <string name="app_name">BlueGuardVPN</string>
     <string name="vpn_channel_name">Состояние VPN</string>
-    <string name="vpn_channel_description">Тихое уведомление о работе активного туннеля BlueGuard VPN</string>
+    <string name="vpn_channel_description">Тихое уведомление о работе активного туннеля BlueGuardVPN</string>
     <string name="vpn_notification_connected">Туннель активен</string>
     <string name="vpn_notification_connecting">Подключение…</string>
     <string name="vpn_notification_disconnect_action">Отключить</string>
     <string name="nav_dashboard">Главная</string>
     <string name="nav_countries">Серверы</string>
     <string name="nav_settings">Настройки</string>
-    <string name="vpn_tile_label">BlueGuard VPN</string>
+    <string name="vpn_tile_label">BlueGuardVPN</string>
     <string name="vpn_tile_active">Защищено</string>
     <string name="vpn_tile_inactive">Отключено</string>
     <string name="vpn_tile_connecting">Подключение…</string>

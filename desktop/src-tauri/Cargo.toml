@@ -2,8 +2,13 @@
 name = "blueguard-desktop"
 version = "1.0.0"
 edition = "2021"
-description = "BlueGuard VPN desktop shell built with Tauri v2"
+default-run = "BlueGuardVPN"
+description = "BlueGuardVPN desktop shell built with Tauri v2"
 license = "MIT"
+
+[[bin]]
+name = "BlueGuardVPN"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
