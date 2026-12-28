@@ -331,7 +331,7 @@ mod tests {
         let (rss, under_warn) = IosPacketEngine::memory_status_mb();
         assert!(rss >= 0.0);
         assert_eq!(under_warn, rss < IOS_EXT_SOFT_WARN_MB);
-        assert!(IOS_EXT_MEMORY_LIMIT_MB > IOS_EXT_SOFT_WARN_MB);
+        const { assert!(IOS_EXT_MEMORY_LIMIT_MB > IOS_EXT_SOFT_WARN_MB) };
     }
 
     #[test]
