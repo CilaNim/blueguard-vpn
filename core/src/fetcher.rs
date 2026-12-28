@@ -136,11 +136,8 @@ impl NodeFetcher {
             }
         };
 
-        let (vpngate_res, warp_res, feeds_res) = tokio::join!(
-            self.fetch_vpngate(),
-            warp_fut,
-            self.fetch_proxy_feeds(),
-        );
+        let (vpngate_res, warp_res, feeds_res) =
+            tokio::join!(self.fetch_vpngate(), warp_fut, self.fetch_proxy_feeds(),);
 
         combine_fetch_results(warp_res, vpngate_res, feeds_res)
     }

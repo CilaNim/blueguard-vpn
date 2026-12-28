@@ -634,9 +634,11 @@ impl Database {
     pub fn load_warp_profile(&self) -> Result<Option<WarpProfile>, CoreError> {
         let conn = self.lock_conn();
         let raw_obf: Option<String> = conn
-            .query_row("SELECT json_obf FROM warp_profile WHERE id = 1", [], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT json_obf FROM warp_profile WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(db_err)?;
 

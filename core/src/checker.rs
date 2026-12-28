@@ -383,7 +383,7 @@ fn build_minimal_tls_client_hello(sni: &str) -> Option<Vec<u8>> {
     let random: [u8; 32] = rand::random();
     body.extend_from_slice(&random);
     body.push(0x00); // session_id len = 0
-    // Cipher suites (TLS 1.3 + common TLS 1.2 AEAD)
+                     // Cipher suites (TLS 1.3 + common TLS 1.2 AEAD)
     let suites: &[u8] = &[
         0x13, 0x01, 0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xcc, 0xa9, 0xcc, 0xa8,
     ];
