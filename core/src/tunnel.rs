@@ -493,16 +493,26 @@ impl Drop for TunDevice {
     }
 }
 
+struct WireGuardLoopOptions {
+    dry_run: bool,
+    node_source: String,
+    instagram_optimization: bool,
+    block_ipv6: bool,
+}
+
 async fn run_wireguard_loop(
     cfg: WireGuardConfig,
     mut tun: TunDevice,
     metrics: Arc<TrafficCounters>,
     mut shutdown_rx: watch::Receiver<bool>,
-    dry_run: bool,
-    node_source: String,
-    instagram_optimization: bool,
-    block_ipv6: bool,
+    opts: WireGuardLoopOptions,
 ) {
+    let WireGuardLoopOptions {
+        dry_run,
+        node_source,
+        instagram_optimization,
+        block_ipv6,
+    } = opts;
     let mut tunn = build_boringtun(&cfg);
     let mut tun_read_buf = Box::new([0u8; PACKET_BUF_SIZE]);
     let mut udp_recv_buf = Box::new([0u8; PACKET_BUF_SIZE]);
@@ -1893,10 +1903,12 @@ impl TunnelManager {
                     tun,
                     metrics,
                     rx,
-                    dry_run,
-                    node.source.clone(),
-                    settings.instagram_optimization,
-                    settings.block_ipv6,
+                    WireGuardLoopOptions {
+                        dry_run,
+                        node_source: node.source.clone(),
+                        instagram_optimization: settings.instagram_optimization,
+                        block_ipv6: settings.block_ipv6,
+                    },
                 )))
             }
             TransportBackend::Vless(vless) => {

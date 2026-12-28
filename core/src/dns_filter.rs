@@ -291,11 +291,11 @@ fn rfc1624_update_checksum(old_csum: u16, old_val: u16, new_val: u16) -> u16 {
 }
 
 fn sum_ones_complement(mut acc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks {
-        acc += u32::from(u16::from_be_bytes([pair[0], pair[1]]));
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for pair in chunks {
+        acc += u32::from(u16::from_be_bytes(*pair));
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         acc += u32::from(u16::from_be_bytes([last, 0]));
     }
     acc

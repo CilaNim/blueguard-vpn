@@ -142,16 +142,14 @@ fn row_to_server(row: &Row<'_>) -> rusqlite::Result<ServerNode> {
 
 fn xor_obfuscate(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
-    let mut block_idx: u64 = 0;
-    for chunk in data.chunks(32) {
+    for (block_idx, chunk) in data.chunks(32).enumerate() {
         let mut hasher = Sha256::new();
         hasher.update(WARP_OBF_SALT);
-        hasher.update(block_idx.to_le_bytes());
+        hasher.update((block_idx as u64).to_le_bytes());
         let mask = hasher.finalize();
         for (b, m) in chunk.iter().zip(mask.iter()) {
             out.push(b ^ m);
         }
-        block_idx += 1;
     }
     out
 }
