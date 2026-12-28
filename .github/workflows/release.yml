@@ -565,6 +565,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-windows, build-android, build-ios]
+    if: always() && needs.build-windows.result == 'success' && needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
