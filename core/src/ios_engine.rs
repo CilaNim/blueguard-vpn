@@ -92,19 +92,23 @@ impl IosPacketEngine {
             return Ok(None);
         }
 
-        match self.tunn.decapsulate(None, udp_datagram, &mut *self.dec_buf) {
-            TunnResult::WriteToTunnelV4(packet, _) => Ok(Some((4, packet.to_vec()))),
-            TunnResult::WriteToTunnelV6(packet, _) => Ok(Some((6, packet.to_vec()))),
-            TunnResult::WriteToNetwork(packet) => {
-                self.push_tx(packet.to_vec());
-                self.drain_pending_tx();
-                Ok(None)
+        let reply = match self
+            .tunn
+            .decapsulate(None, udp_datagram, &mut *self.dec_buf)
+        {
+            TunnResult::WriteToTunnelV4(packet, _) => return Ok(Some((4, packet.to_vec()))),
+            TunnResult::WriteToTunnelV6(packet, _) => return Ok(Some((6, packet.to_vec()))),
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            TunnResult::Done => return Ok(None),
+            TunnResult::Err(err) => {
+                return Err(CoreError::Tunnel(format!(
+                    "wireguard decapsulate error: {err:?}"
+                )));
             }
-            TunnResult::Done => Ok(None),
-            TunnResult::Err(err) => Err(CoreError::Tunnel(format!(
-                "wireguard decapsulate error: {err:?}"
-            ))),
-        }
+        };
+        self.push_tx(reply);
+        self.drain_pending_tx();
+        Ok(None)
     }
 
     pub fn update_timers(&mut self) -> Option<Vec<u8>> {
@@ -139,15 +143,14 @@ impl IosPacketEngine {
 
     fn drain_pending_tx(&mut self) {
         for _ in 0..MAX_DECAP_DRAIN_ITERS {
-            match self.tunn.decapsulate(None, &[], &mut *self.dec_buf) {
-                TunnResult::WriteToNetwork(packet) => {
-                    self.push_tx(packet.to_vec());
-                }
+            let reply = match self.tunn.decapsulate(None, &[], &mut *self.dec_buf) {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
                 TunnResult::Done
                 | TunnResult::WriteToTunnelV4(_, _)
                 | TunnResult::WriteToTunnelV6(_, _)
                 | TunnResult::Err(_) => break,
-            }
+            };
+            self.push_tx(reply);
         }
     }
 }
@@ -222,7 +225,10 @@ pub fn check_update_json(current_version_code: u32, version_url: Option<&str>) -
         .map(ToOwned::to_owned)
         .unwrap_or_else(updater::resolve_version_json_url);
 
-    match rt.block_on(updater::check_for_update_from_url(&target_url, current_version_code)) {
+    match rt.block_on(updater::check_for_update_from_url(
+        &target_url,
+        current_version_code,
+    )) {
         Ok(Some(manifest)) => {
             serde_json::json!({ "available": true, "manifest": manifest }).to_string()
         }
