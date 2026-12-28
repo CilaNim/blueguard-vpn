@@ -15,8 +15,8 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
 
-const CURRENT_VERSION_CODE: u32 = 20;
-const CURRENT_VERSION_NAME: &str = "1.3.4";
+const CURRENT_VERSION_CODE: u32 = 21;
+const CURRENT_VERSION_NAME: &str = "1.3.5";
 
 #[derive(Clone)]
 struct AppState(Arc<BlueGuardEngine>);

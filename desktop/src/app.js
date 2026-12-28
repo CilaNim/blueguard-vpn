@@ -10,8 +10,8 @@
   };
 
   const FALLBACK_APP_VERSION = {
-    version_code: 20,
-    version_name: "1.3.4",
+    version_code: 21,
+    version_name: "1.3.5",
   };
 
   const DEFAULT_SETTINGS = {
