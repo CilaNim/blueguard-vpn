@@ -14,24 +14,39 @@ pub mod updater;
 pub mod warp;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::Utc;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 pub use crate::checker::NodeChecker;
 pub use crate::db::Database;
-pub use crate::dns_filter::{INSTAGRAM_ANDROID_PKG, INSTAGRAM_DOMAINS, MTU_FIXED, TCP_MSS_CLAMP};
+pub use crate::dns_filter::{
+    build_ipv4_udp_dns_reply, extract_ipv4_udp_dns_query, extract_ipv4_udp_dns_response,
+    DnsLruCache, DNS_CACHE_MAX_ENTRIES, DNS_CACHE_MAX_TTL_SECS, DNS_CACHE_MIN_TTL_SECS,
+    INSTAGRAM_ANDROID_PKG, INSTAGRAM_DOMAINS, MTU_FIXED, TCP_MSS_CLAMP,
+};
 pub use crate::fetcher::{default_bootstrap_nodes, import_user_config, NodeFetcher};
 pub use crate::ios_engine::{
-    parse_excluded_ipv4_routes, IosPacketEngine, IOS_EXT_MEMORY_LIMIT_MB, IOS_EXT_SOFT_WARN_MB,
+    parse_excluded_ipv4_routes, IosPacketEngine, IOS_DNS_CACHE_CAPACITY, IOS_EXT_MEMORY_LIMIT_MB,
+    IOS_EXT_SOFT_WARN_MB,
 };
 pub use crate::metrics::{current_rss_mb, TrafficCounters};
 pub use crate::models::{
     AppSettings, CoreError, DnsProtocol, LogEntry, ProtocolKind, RefreshProgress, ServerNode,
     TunnelSnapshot, TunnelStatus,
 };
-pub use crate::tunnel::{TunnelManager, RECONNECT_DELAY, RECONNECT_DELAY_MS};
+pub use crate::tunnel::{
+    classify_ip_packet_priority, configure_tcp_stream, configure_udp_socket,
+    select_next_failover_node, DegradationMonitor, PacketSlab, QosPriority, QosTxQueue, SlabPacket,
+    TunnelManager,
+};
+pub use crate::tunnel::{
+    DEGRADATION_WINDOW, DISCONNECT_JOIN_TIMEOUT, LOSS_THRESHOLD_PCT, RECONNECT_DELAY,
+    RECONNECT_DELAY_MS, SLAB_CAPACITY, SLAB_SLOT_SIZE, UDP_BATCH_SIZE,
+};
 pub use crate::updater::{PlatformAsset, UpdateError, UpdateState, VersionManifest};
 pub use crate::warp::{WarpProfile, CLOUDFLARE_WARP_REG_URL};
 
@@ -83,10 +98,30 @@ impl BlueGuardEngine {
         })
     }
 
+    pub fn is_tunnel_active(&self) -> bool {
+        self.tunnel.is_active()
+    }
+
     pub async fn refresh_servers(
         &self,
         progress_tx: Option<mpsc::Sender<RefreshProgress>>,
     ) -> Result<Vec<ServerNode>, CoreError> {
+        if self.is_tunnel_active() {
+            let cached = self.db.list_servers(None, None)?;
+            let count = cached.len();
+            if let Some(tx) = &progress_tx {
+                let _ = tx.try_send(RefreshProgress {
+                    stage: "done".to_string(),
+                    fetched: count,
+                    checked: count,
+                    alive: count,
+                    total: count,
+                    percent: 100,
+                });
+            }
+            return Ok(cached);
+        }
+
         if let Some(tx) = &progress_tx {
             let _ = tx.try_send(RefreshProgress {
                 stage: "fetching".to_string(),
@@ -106,16 +141,66 @@ impl BlueGuardEngine {
             &format!("fetched {fetched_count} candidate nodes"),
         );
 
-        let alive = self.checker.check_all(fetched, progress_tx).await;
-        self.db.upsert_servers(&alive)?;
+        let active_flag = self.tunnel.active_flag();
+        let alive = self
+            .checker
+            .check_all_guarded(fetched, &active_flag, progress_tx)
+            .await;
 
-        let _ = self.db.append_log(
-            "INFO",
-            "blueguard::engine",
-            &format!("stored {} reachable nodes", alive.len()),
-        );
+        if !active_flag.load(Ordering::Acquire) {
+            self.db.upsert_servers(&alive)?;
+            let _ = self.db.append_log(
+                "INFO",
+                "blueguard::engine",
+                &format!("stored {} reachable nodes", alive.len()),
+            );
+        }
 
         self.db.list_servers(None, None)
+    }
+
+    pub fn refresh_servers_background(
+        &self,
+        progress_tx: Option<mpsc::Sender<RefreshProgress>>,
+    ) -> JoinHandle<Result<Vec<ServerNode>, CoreError>> {
+        let db = Arc::clone(&self.db);
+        let tunnel = Arc::clone(&self.tunnel);
+        let fetcher = Arc::clone(&self.fetcher);
+        let checker = Arc::clone(&self.checker);
+
+        tokio::spawn(async move {
+            if tunnel.is_active() {
+                let cached = db.list_servers(None, None)?;
+                let count = cached.len();
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.try_send(RefreshProgress {
+                        stage: "done".to_string(),
+                        fetched: count,
+                        checked: count,
+                        alive: count,
+                        total: count,
+                        percent: 100,
+                    });
+                }
+                return Ok(cached);
+            }
+
+            let fetched = fetcher.fetch_all_with_db(&db).await?;
+            let active_flag = tunnel.active_flag();
+            let alive = checker
+                .check_all_guarded(fetched, &active_flag, progress_tx)
+                .await;
+            if !active_flag.load(Ordering::Acquire) {
+                db.upsert_servers(&alive)?;
+            }
+            db.list_servers(None, None)
+        })
+    }
+
+    pub fn select_failover_server(&self) -> Result<Option<ServerNode>, CoreError> {
+        let current_id = self.tunnel.active_server_id();
+        let candidates = self.db.list_servers(None, None)?;
+        Ok(select_next_failover_node(&candidates, current_id.as_deref()))
     }
 
     pub fn import_config(&self, raw: &str) -> Result<Vec<ServerNode>, CoreError> {

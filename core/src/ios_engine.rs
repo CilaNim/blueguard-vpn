@@ -6,7 +6,7 @@ use boringtun::noise::{Tunn, TunnResult};
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
 
-use crate::dns_filter;
+use crate::dns_filter::{self, DnsLruCache};
 use crate::metrics::current_rss_mb;
 use crate::models::{CoreError, ProtocolKind};
 use crate::tunnel::{build_boringtun, parse_wireguard_config};
@@ -15,9 +15,11 @@ use crate::warp;
 
 pub const IOS_EXT_MEMORY_LIMIT_MB: f32 = 50.0;
 pub const IOS_EXT_SOFT_WARN_MB: f32 = 35.0;
+pub const IOS_DNS_CACHE_CAPACITY: usize = 256;
 
 const PACKET_BUF_SIZE: usize = 4096;
 const MAX_TX_QUEUE_LEN: usize = 64;
+const MAX_LOCAL_RX_QUEUE_LEN: usize = 32;
 const MAX_DECAP_DRAIN_ITERS: usize = 8;
 
 static IOS_RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -57,6 +59,8 @@ pub struct IosPacketEngine {
     timer_buf: Box<[u8; PACKET_BUF_SIZE]>,
     scratch_buf: Box<[u8; PACKET_BUF_SIZE]>,
     tx_queue: VecDeque<Vec<u8>>,
+    local_rx_queue: VecDeque<Vec<u8>>,
+    dns_cache: DnsLruCache,
     warp_reserved: Option<[u8; 3]>,
     instagram_optimization: bool,
     ipv4_only: bool,
@@ -83,6 +87,8 @@ impl IosPacketEngine {
             timer_buf: Box::new([0u8; PACKET_BUF_SIZE]),
             scratch_buf: Box::new([0u8; PACKET_BUF_SIZE]),
             tx_queue: VecDeque::with_capacity(8),
+            local_rx_queue: VecDeque::with_capacity(8),
+            dns_cache: DnsLruCache::new(IOS_DNS_CACHE_CAPACITY),
             warp_reserved,
             instagram_optimization: true,
             ipv4_only,
@@ -94,10 +100,44 @@ impl IosPacketEngine {
         self.instagram_optimization = enabled;
     }
 
-    /// Returns a synthetic ICMPv6 Destination Unreachable or ICMPv4 Port Unreachable
-    /// response when an outbound packet should be locally rejected for fast IPv4/HTTP2 fallback.
+    /// Serves a cached DNS reply (or instant empty NOERROR for AAAA when Instagram optimization
+    /// is enabled) as a complete IPv4/UDP packet without touching the network.
+    pub fn lookup_cached_dns_reply(&self, ip_packet: &[u8]) -> Option<Vec<u8>> {
+        let dns_query = dns_filter::extract_ipv4_udp_dns_query(ip_packet)?;
+        if self.instagram_optimization && dns_filter::is_aaaa_query(dns_query) {
+            let reply = dns_filter::build_empty_noerror_aaaa_response(dns_query)?;
+            return dns_filter::build_ipv4_udp_dns_reply(ip_packet, &reply);
+        }
+        let cached = self.dns_cache.get(dns_query)?;
+        dns_filter::build_ipv4_udp_dns_reply(ip_packet, &cached)
+    }
+
+    /// Records a DNS response embedded in a plaintext IPv4/UDP packet into the bounded iOS cache.
+    pub fn record_dns_response(&self, ip_packet: &[u8]) -> bool {
+        let Some(dns_resp) = dns_filter::extract_ipv4_udp_dns_response(ip_packet) else {
+            return false;
+        };
+        self.dns_cache.put(dns_resp)
+    }
+
+    pub fn dns_cache_len(&self) -> usize {
+        self.dns_cache.len()
+    }
+
+    pub fn poll_local_reply(&mut self) -> Option<Vec<u8>> {
+        self.local_rx_queue.pop_front()
+    }
+
+    /// Returns a synthetic ICMPv6 Destination Unreachable, ICMPv4 Port Unreachable, or cached
+    /// local DNS reply packet when an outbound packet can be answered immediately without VPN TX.
     pub fn build_local_reject_packet(&self, ip_packet: &[u8]) -> Option<Vec<u8>> {
-        if !self.instagram_optimization || ip_packet.is_empty() {
+        if ip_packet.is_empty() {
+            return None;
+        }
+        if let Some(dns_reply) = self.lookup_cached_dns_reply(ip_packet) {
+            return Some(dns_reply);
+        }
+        if !self.instagram_optimization {
             return None;
         }
         if (ip_packet[0] >> 4) == 6 && self.ipv4_only {
@@ -120,6 +160,11 @@ impl IosPacketEngine {
         if ip_packet.is_empty() {
             return Ok(None);
         }
+        if let Some(local_dns_reply) = self.lookup_cached_dns_reply(ip_packet) {
+            self.push_local_rx(local_dns_reply);
+            return Ok(None);
+        }
+
         let len = ip_packet.len().min(PACKET_BUF_SIZE);
         self.scratch_buf[..len].copy_from_slice(&ip_packet[..len]);
         let pkt = &mut self.scratch_buf[..len];
@@ -175,7 +220,12 @@ impl IosPacketEngine {
         };
 
         let reply = match self.tunn.decapsulate(None, input, &mut *self.dec_buf) {
-            TunnResult::WriteToTunnelV4(packet, _) => return Ok(Some((4, packet.to_vec()))),
+            TunnResult::WriteToTunnelV4(packet, _) => {
+                if let Some(dns_resp) = dns_filter::extract_ipv4_udp_dns_response(packet) {
+                    self.dns_cache.put(dns_resp);
+                }
+                return Ok(Some((4, packet.to_vec())));
+            }
             TunnResult::WriteToTunnelV6(packet, _) => return Ok(Some((6, packet.to_vec()))),
             TunnResult::WriteToNetwork(packet) => {
                 if let Some(reserved) = self.warp_reserved {
@@ -228,6 +278,13 @@ impl IosPacketEngine {
             let _ = self.tx_queue.pop_front();
         }
         self.tx_queue.push_back(packet);
+    }
+
+    fn push_local_rx(&mut self, packet: Vec<u8>) {
+        if self.local_rx_queue.len() >= MAX_LOCAL_RX_QUEUE_LEN {
+            let _ = self.local_rx_queue.pop_front();
+        }
+        self.local_rx_queue.push_back(packet);
     }
 
     fn drain_pending_tx(&mut self) {
@@ -431,6 +488,71 @@ mod tests {
     #[test]
     fn ios_engine_rejects_invalid_config() {
         assert!(IosPacketEngine::new("[Interface]\nPrivateKey = invalid\n").is_err());
+    }
+
+    #[test]
+    fn ios_engine_serves_cached_dns_reply_locally() {
+        const { assert!(IOS_DNS_CACHE_CAPACITY == 256) };
+        let mut engine = IosPacketEngine::new(&sample_wg_conf()).unwrap();
+
+        // Build DNS A response for example.com (TTL 120s, 93.184.216.34) wrapped in IPv4/UDP.
+        let mut dns_resp = vec![
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        dns_resp.push(7);
+        dns_resp.extend_from_slice(b"example");
+        dns_resp.push(3);
+        dns_resp.extend_from_slice(b"com");
+        dns_resp.extend_from_slice(&[
+            0x00, 0x00, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x78, 0x00, 0x04, 93, 184, 216, 34,
+        ]);
+
+        let resp_udp_len = (8 + dns_resp.len()) as u16;
+        let resp_total_len = 20 + resp_udp_len;
+        let mut resp_ip = vec![0u8; usize::from(resp_total_len)];
+        resp_ip[0] = 0x45;
+        resp_ip[2..4].copy_from_slice(&resp_total_len.to_be_bytes());
+        resp_ip[8] = 64;
+        resp_ip[9] = 17;
+        resp_ip[12..16].copy_from_slice(&[1, 1, 1, 1]);
+        resp_ip[16..20].copy_from_slice(&[10, 66, 0, 2]);
+        resp_ip[20..22].copy_from_slice(&53u16.to_be_bytes());
+        resp_ip[22..24].copy_from_slice(&51000u16.to_be_bytes());
+        resp_ip[24..26].copy_from_slice(&resp_udp_len.to_be_bytes());
+        resp_ip[28..].copy_from_slice(&dns_resp);
+
+        assert!(engine.record_dns_response(&resp_ip));
+        assert_eq!(engine.dns_cache_len(), 1);
+
+        // Query for example.com with new TXID 0xABCD hits cache locally with zero VPN TX.
+        let mut dns_query = vec![
+            0xAB, 0xCD, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        dns_query.push(7);
+        dns_query.extend_from_slice(b"example");
+        dns_query.push(3);
+        dns_query.extend_from_slice(b"com");
+        dns_query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+
+        let q_udp_len = (8 + dns_query.len()) as u16;
+        let q_total_len = 20 + q_udp_len;
+        let mut q_ip = vec![0u8; usize::from(q_total_len)];
+        q_ip[0] = 0x45;
+        q_ip[2..4].copy_from_slice(&q_total_len.to_be_bytes());
+        q_ip[8] = 64;
+        q_ip[9] = 17;
+        q_ip[12..16].copy_from_slice(&[10, 66, 0, 2]);
+        q_ip[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        q_ip[20..22].copy_from_slice(&51001u16.to_be_bytes());
+        q_ip[22..24].copy_from_slice(&53u16.to_be_bytes());
+        q_ip[24..26].copy_from_slice(&q_udp_len.to_be_bytes());
+        q_ip[28..].copy_from_slice(&dns_query);
+
+        assert!(engine.handle_outbound_ip(&q_ip).unwrap().is_none());
+        let local_reply = engine.poll_local_reply().unwrap();
+        let reply_dns = dns_filter::extract_ipv4_udp_dns_response(&local_reply).unwrap();
+        assert_eq!(&reply_dns[0..2], &[0xAB, 0xCD]);
     }
 
     #[test]

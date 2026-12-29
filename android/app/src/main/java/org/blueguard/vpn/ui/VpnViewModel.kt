@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -83,9 +84,22 @@ class VpnViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(VpnUiState())
     val uiState: StateFlow<VpnUiState> = _uiState.asStateFlow()
 
+    private var isUiForeground: Boolean = false
+    private var statsJob: Job? = null
+
     init {
-        startStatsLoop()
         observeVpnRuntime()
+    }
+
+    fun setUiForeground(active: Boolean) {
+        if (isUiForeground == active) return
+        isUiForeground = active
+        if (active) {
+            startStatsLoop()
+        } else {
+            statsJob?.cancel()
+            statsJob = null
+        }
     }
 
     private fun observeVpnRuntime() {
@@ -101,23 +115,28 @@ class VpnViewModel : ViewModel() {
                         rxTotalBytes = live.rxTotalBytes,
                         uptimeSecs = live.uptimeSecs
                     )
-                    current.copy(
-                        snapshot = merged,
-                        errorMessage = when (live.status) {
-                            is TunnelStatus.Error,
-                            TunnelStatus.Reconnecting -> live.errorMessage
-                            TunnelStatus.Connected -> if (
-                                current.snapshot.status is TunnelStatus.Error ||
-                                current.snapshot.status is TunnelStatus.Reconnecting ||
-                                current.snapshot.status is TunnelStatus.Connecting
-                            ) {
-                                null
-                            } else {
-                                current.errorMessage
-                            }
-                            else -> current.errorMessage
+                    val nextError = when (live.status) {
+                        is TunnelStatus.Error,
+                        TunnelStatus.Reconnecting -> live.errorMessage
+                        TunnelStatus.Connected -> if (
+                            current.snapshot.status is TunnelStatus.Error ||
+                            current.snapshot.status is TunnelStatus.Reconnecting ||
+                            current.snapshot.status is TunnelStatus.Connecting
+                        ) {
+                            null
+                        } else {
+                            current.errorMessage
                         }
-                    )
+                        else -> current.errorMessage
+                    }
+                    if (merged == current.snapshot && nextError == current.errorMessage) {
+                        current
+                    } else {
+                        current.copy(
+                            snapshot = merged,
+                            errorMessage = nextError
+                        )
+                    }
                 }
             }
         }
@@ -203,7 +222,7 @@ class VpnViewModel : ViewModel() {
                 }
                 val nowUnix = System.currentTimeMillis() / 1000L
                 val lastCheck = persistedUpdateState?.lastCheckUnix ?: 0L
-                if (lastCheck <= 0L || (nowUnix - lastCheck) > AppUpdater.AUTO_CHECK_INTERVAL_SECS) {
+                if (!isVpnActiveNow() && (lastCheck <= 0L || (nowUnix - lastCheck) > AppUpdater.AUTO_CHECK_INTERVAL_SECS)) {
                     checkForUpdates(manual = false)
                 }
             } catch (ce: CancellationException) {
@@ -216,11 +235,19 @@ class VpnViewModel : ViewModel() {
         }
     }
 
+    private fun isVpnActiveNow(): Boolean {
+        val status = VpnRuntimeState.state.value.status
+        return status is TunnelStatus.Connected ||
+            status is TunnelStatus.Connecting ||
+            status is TunnelStatus.Reconnecting
+    }
+
     private fun startStatsLoop() {
-        viewModelScope.launch {
+        statsJob?.cancel()
+        statsJob = viewModelScope.launch {
             var tick = 0
-            while (isActive) {
-                // Sample expensive kernel Debug.getMemoryInfo() every 5th tick (~10s active / ~20s idle)
+            while (isActive && isUiForeground) {
+                // Sample expensive kernel Debug.getMemoryInfo() every 5th tick (~5s active / ~15s idle)
                 val measuredRam = if (tick % 5 == 0) {
                     withContext(Dispatchers.Default) { readProcessRamMb() }
                 } else {
@@ -258,13 +285,17 @@ class VpnViewModel : ViewModel() {
                     } else {
                         baseSnap
                     }
-                    current.copy(
-                        ramMb = if (measuredRam > 0f) measuredRam else current.ramMb,
-                        snapshot = effectiveSnap
-                    )
+                    val nextRam = if (measuredRam > 0f) measuredRam else current.ramMb
+                    if (effectiveSnap == current.snapshot && nextRam == current.ramMb) {
+                        current
+                    } else {
+                        current.copy(
+                            ramMb = nextRam,
+                            snapshot = effectiveSnap
+                        )
+                    }
                 }
-                val isConnected = VpnRuntimeState.state.value.status is TunnelStatus.Connected
-                delay(if (isConnected) STATS_INTERVAL_MS else STATS_INTERVAL_MS * 2L)
+                delay(if (isVpnActiveNow()) STATS_ACTIVE_INTERVAL_MS else STATS_IDLE_INTERVAL_MS)
             }
         }
     }
@@ -780,6 +811,9 @@ class VpnViewModel : ViewModel() {
     }
 
     fun checkForUpdates(manual: Boolean) {
+        if (!manual && isVpnActiveNow()) {
+            return
+        }
         val currentState = _uiState.value
         if (!currentState.engineReady ||
             currentState.updateState.isChecking ||
@@ -1118,6 +1152,7 @@ class VpnViewModel : ViewModel() {
     }
 
     companion object {
-        private const val STATS_INTERVAL_MS = 2000L
+        private const val STATS_ACTIVE_INTERVAL_MS = 1000L
+        private const val STATS_IDLE_INTERVAL_MS = 3000L
     }
 }

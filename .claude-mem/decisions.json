@@ -1,6 +1,6 @@
 {
   "project": "blueguard-vpn",
-  "updated_at": "2026-12-28",
+  "updated_at": "2026-12-29",
   "ram_budgets_mb": {
     "desktop_active": { "min": 25, "max": 38 },
     "desktop_tray": { "min": 12, "max": 18 },
@@ -114,6 +114,12 @@
       "title": "Instagram/Meta CDN optimization, direct bypass preset, and WARP media UI",
       "status": "accepted",
       "rationale": "Adds instagram_optimization (default ON) and instagram_direct_bypass (default OFF, auto-managing instagram.com, cdninstagram.com, fbcdn.net in split exclusions / iOS bounded excludedRoutes), pinned 'Оптимальный (WARP / Медиа)' card, media_ready sorting priority, and blue-and-white 'Медиа' badge (#DBEAFE/#1D4ED8) across Desktop and iOS while preserving CSP and iOS <30 MB extension budget."
+    },
+    {
+      "id": "ADR-012",
+      "title": "v1.3.7 (versionCode 23): Zero-Stall Split Tunneling, PacketSlab/QoS/DNS-LRU core, guarded checks, and upgraded auto-release",
+      "status": "accepted",
+      "rationale": "Switches Android default to native zero-stall Split Tunneling (KEY_AUTO_PAUSE_ENABLED=false, addDisallowedApplication) without VPN teardown; suspends UI telemetry timers and background update checks while backgrounded or connected across Android/Desktop/iOS; adds zero-alloc PacketSlab (128x4KB), 2-tier QosTxQueue with bulk head-drop, DnsLruCache (1024 entries, 256 on iOS), SO_LINGER(0) fast RST teardown, Linux/Android recvmmsg/sendmmsg batching, 150ms disconnect abort timeout, active-tunnel-guarded NodeChecker, and 5s/10%-loss DegradationMonitor auto-failover keeping 3s reconnect policy; adds optional 4-secret Cloudflare R2 auto-publish and shared scripts/publish_telegram.{ps1,sh} using inline GitHub Release button, --form-string for @channel chat_ids, inline SHA-256 checksums without uploading SHA256SUMS.txt, and <=950-char APK caption with sendMessage fallback."
     }
   ],
   "active_skills": [

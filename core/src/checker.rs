@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -68,12 +68,31 @@ impl NodeChecker {
         nodes: Vec<ServerNode>,
         progress_tx: Option<mpsc::Sender<RefreshProgress>>,
     ) -> Vec<ServerNode> {
+        let inactive = AtomicBool::new(false);
+        self.check_all_guarded(nodes, &inactive, progress_tx).await
+    }
+
+    /// Guarded variant of [`Self::check_all`] that skips all network probes whenever
+    /// `tunnel_active` is `true` and aborts mid-batch if the tunnel activates during checks.
+    pub async fn check_all_guarded(
+        &self,
+        nodes: Vec<ServerNode>,
+        tunnel_active: &AtomicBool,
+        progress_tx: Option<mpsc::Sender<RefreshProgress>>,
+    ) -> Vec<ServerNode> {
+        if tunnel_active.load(AtomicOrdering::Acquire) {
+            let total = nodes.len();
+            send_progress(&progress_tx, "skipped", total, 0, total, total).await;
+            return nodes;
+        }
+
         let total = nodes.len();
         if total == 0 {
             send_progress(&progress_tx, "done", 0, 0, 0, 0).await;
             return Vec::new();
         }
 
+        let original_nodes = nodes.clone();
         send_progress(&progress_tx, "checking", total, 0, 0, total).await;
 
         let semaphore = Arc::new(Semaphore::new(self.concurrency));
@@ -82,6 +101,12 @@ impl NodeChecker {
         let mut join_set = JoinSet::new();
 
         for mut node in nodes {
+            if tunnel_active.load(AtomicOrdering::Acquire) {
+                join_set.abort_all();
+                send_progress(&progress_tx, "skipped", total, 0, total, total).await;
+                return original_nodes;
+            }
+
             let sem = Arc::clone(&semaphore);
             let checked_c = Arc::clone(&checked);
             let alive_c = Arc::clone(&alive);
@@ -138,9 +163,31 @@ impl NodeChecker {
         }
 
         let mut results = Vec::new();
-        while let Some(joined) = join_set.join_next().await {
-            if let Ok(Some(node)) = joined {
-                results.push(node);
+        let mut guard_tick = tokio::time::interval(Duration::from_millis(50));
+        guard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            if tunnel_active.load(AtomicOrdering::Acquire) {
+                join_set.abort_all();
+                send_progress(&progress_tx, "skipped", total, 0, total, total).await;
+                return original_nodes;
+            }
+
+            tokio::select! {
+                _ = guard_tick.tick() => {
+                    if tunnel_active.load(AtomicOrdering::Acquire) {
+                        join_set.abort_all();
+                        send_progress(&progress_tx, "skipped", total, 0, total, total).await;
+                        return original_nodes;
+                    }
+                }
+                next = join_set.join_next() => {
+                    match next {
+                        Some(Ok(Some(node))) => results.push(node),
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
             }
         }
 
@@ -561,5 +608,45 @@ mod tests {
         assert!(evaluate_media_ready(&plain, 100, true, None));
         assert!(evaluate_media_ready(&plain, 100, false, Some(300.0)));
         assert!(!evaluate_media_ready(&plain, 100, false, Some(100.0)));
+    }
+
+    #[tokio::test]
+    async fn checker_skips_all_probes_while_tunnel_active() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_c = Arc::clone(&accepted);
+
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted_c.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        });
+
+        let checker = NodeChecker::new()
+            .with_timeouts(Duration::from_millis(500), Duration::from_millis(500));
+        let tunnel_active = AtomicBool::new(true);
+        let nodes = vec![
+            make_node("n1", "DE", "127.0.0.1", port, false),
+            make_node("n2", "NL", "127.0.0.1", port, true),
+        ];
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let returned = checker
+            .check_all_guarded(nodes, &tunnel_active, Some(tx))
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        accept_task.abort();
+
+        assert_eq!(accepted.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(returned.len(), 2);
+        assert_eq!(returned[0].id, "n1");
+        assert_eq!(returned[1].id, "n2");
+        assert!(returned[0].ping_ms.is_none());
+        assert!(returned[1].ping_ms.is_none());
+
+        let progress = rx.try_recv().unwrap();
+        assert_eq!(progress.stage, "skipped");
     }
 }

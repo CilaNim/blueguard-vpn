@@ -10,8 +10,8 @@
   };
 
   const FALLBACK_APP_VERSION = {
-    version_code: 22,
-    version_name: "1.3.6",
+    version_code: 23,
+    version_name: "1.3.7",
   };
 
   const INSTAGRAM_DOMAINS = ["instagram.com", "cdninstagram.com", "fbcdn.net"];
@@ -868,8 +868,14 @@
     const ram = Number.isFinite(snapshot.ram_mb) && snapshot.ram_mb > 0
       ? Math.round(snapshot.ram_mb)
       : 0;
-    el.ramPill.textContent = ram > 0 ? `RAM: ${ram} MB` : "RAM: -- MB";
-    el.speedPill.textContent = `↑ ${formatBytesRate(snapshot.tx_bps)}  ↓ ${formatBytesRate(snapshot.rx_bps)}`;
+    const nextRamText = ram > 0 ? `RAM: ${ram} MB` : "RAM: -- MB";
+    if (el.ramPill.textContent !== nextRamText) {
+      el.ramPill.textContent = nextRamText;
+    }
+    const nextSpeedText = `↑ ${formatBytesRate(snapshot.tx_bps)}  ↓ ${formatBytesRate(snapshot.rx_bps)}`;
+    if (el.speedPill.textContent !== nextSpeedText) {
+      el.speedPill.textContent = nextSpeedText;
+    }
   }
 
   const STAGE_LABELS = {
@@ -1364,6 +1370,7 @@
   }
 
   async function handleCheckUpdates({ silent = false } = {}) {
+    if (silent && state.snapshot.status?.state === "Connected") return;
     if (state.checkingUpdate || state.downloadingUpdate) return;
     state.checkingUpdate = true;
     el.checkUpdatesBtn.disabled = true;
@@ -1616,11 +1623,50 @@
     });
   }
 
+  function stopPollingTimers() {
+    if (state.metricsTimer !== null) {
+      clearInterval(state.metricsTimer);
+      state.metricsTimer = null;
+    }
+    if (state.uptimeTimer !== null) {
+      clearInterval(state.uptimeTimer);
+      state.uptimeTimer = null;
+    }
+  }
+
+  function startPollingTimers() {
+    if (document.hidden) return;
+    stopPollingTimers();
+    state.metricsTimer = setInterval(() => {
+      if (!document.hidden) void pollSnapshot();
+    }, 1000);
+    state.uptimeTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (state.snapshot.status?.state === "Connected" && state.connectedAtMs) {
+        const nextUptime = Math.floor((Date.now() - state.connectedAtMs) / 1000);
+        if (state.snapshot.uptime_secs !== nextUptime) {
+          state.snapshot.uptime_secs = nextUptime;
+          const formatted = formatUptime(nextUptime);
+          if (el.uptimeValue.textContent !== formatted) {
+            el.uptimeValue.textContent = formatted;
+          }
+        }
+      }
+    }, 1000);
+  }
+
   async function pollSnapshot() {
+    if (document.hidden) return;
     try {
       const snap = await bridge.getSnapshot();
+      const prevStatus = state.snapshot.status?.state || "Disconnected";
+      const prevDetail = state.snapshot.status?.detail || "";
+      const prevServerId = state.snapshot.active_server?.id || null;
+      const prevIp = state.snapshot.external_ip || null;
+      const prevUptime = state.snapshot.uptime_secs || 0;
+
       // Keep optimistic Connecting status while connect call is running
-      if (state.snapshot.status?.state === "Connecting" && snap.status?.state === "Disconnected") {
+      if (prevStatus === "Connecting" && snap.status?.state === "Disconnected") {
         state.snapshot.ram_mb = snap.ram_mb;
         renderMetrics(state.snapshot);
         return;
@@ -1630,7 +1676,31 @@
         ...snap,
         external_ip: snap.external_ip || state.snapshot.external_ip,
       };
-      renderDashboard();
+
+      const nextStatus = state.snapshot.status?.state || "Disconnected";
+      const nextDetail = state.snapshot.status?.detail || "";
+      const nextServerId = state.snapshot.active_server?.id || null;
+      const nextIp = state.snapshot.external_ip || null;
+
+      if (
+        nextStatus !== prevStatus ||
+        nextDetail !== prevDetail ||
+        nextServerId !== prevServerId ||
+        nextIp !== prevIp
+      ) {
+        renderDashboard();
+      } else {
+        renderMetrics(state.snapshot);
+        if (nextStatus === "Connected") {
+          const nextUptime = state.snapshot.uptime_secs || 0;
+          if (nextUptime !== prevUptime) {
+            const formatted = formatUptime(nextUptime);
+            if (el.uptimeValue.textContent !== formatted) {
+              el.uptimeValue.textContent = formatted;
+            }
+          }
+        }
+      }
     } catch {
       // Ignore transient polling failures
     }
@@ -1685,17 +1755,20 @@
     await pollSnapshot();
     void refreshExternalIp();
 
-    if (isTauri) {
+    if (isTauri && state.snapshot.status?.state !== "Connected") {
       void handleCheckUpdates({ silent: true });
     }
 
-    state.metricsTimer = setInterval(() => void pollSnapshot(), 1800);
-    state.uptimeTimer = setInterval(() => {
-      if (state.snapshot.status?.state === "Connected" && state.connectedAtMs) {
-        state.snapshot.uptime_secs = Math.floor((Date.now() - state.connectedAtMs) / 1000);
-        el.uptimeValue.textContent = formatUptime(state.snapshot.uptime_secs);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        stopPollingTimers();
+      } else {
+        void pollSnapshot();
+        startPollingTimers();
       }
-    }, 1000);
+    });
+
+    startPollingTimers();
 
     if (state.settings.auto_connect && state.selectedServerId && state.snapshot.status?.state === "Disconnected") {
       void selectAndConnectServer(state.selectedServerId);

@@ -22,6 +22,14 @@
 - Android active service + UI: `35–55 MB`
 - iOS `PacketTunnelExtension`: `< 50 MB` limit (`< 30 MB` target, `current_thread` Tokio runtime)
 
+## v1.3.7 Performance, Zero-Stall & Release Pipeline (ADR-012)
+- Version: `1.3.7` / Android `versionCode 23` / iOS `CFBundleVersion 23`.
+- Android Zero-Stall default: `KEY_AUTO_PAUSE_ENABLED = false` uses native `addDisallowedApplication(pkg)` with 0 ms entry and no TUN teardown; auto-pause remains optional.
+- Core hot path (`core/src/{dns_filter,tunnel,checker,ios_engine,lib}.rs`): `PacketSlab` (128x4KB zero-alloc), 2-tier `QosTxQueue` (High for `<=128B`, DNS:53, TCP SYN/FIN/RST, pure ACK, TLS handshake; bulk head-drop), `DnsLruCache` (1024 entries on Desktop/Android, 256 on iOS), `socket2` buffers (4/2/1 MB fallback) + `TCP_NODELAY` + `SO_LINGER(0)` fast RST teardown, `recvmmsg`/`sendmmsg` batching on Linux/Android, `150ms` disconnect join timeout before `abort()`.
+- Guarded probes & failover: `NodeChecker::check_all_guarded` skips all probes while `tunnel_active`; `DegradationMonitor` triggers auto-failover after `5s` at `>10%` loss (preferring `media_ready` nodes) while keeping exact `3s` reconnect backoff.
+- Background UI hygiene: telemetry timers pause when backgrounded/hidden (Android `onStart`/`onStop`, Desktop `visibilitychange`, iOS `didEnterBackground`/`willEnterForeground`), and automatic background update checks skip while connected.
+- Release automation: `.github/workflows/release.yml` adds optional R2 publish step gated on all 4 secrets (`R2_BUCKET`, `R2_PUBLIC_URL`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`) and calls `scripts/publish_telegram.sh` (mirrored by PS 5.1 `scripts/publish_telegram.ps1`). Telegram delivery NEVER uploads `SHA256SUMS.txt` (hashes embedded in text/caption), always uses `--form-string` for `chat_id`/`caption`/`reply_markup`, attaches inline button «Открыть GitHub Release», keeps APK caption `<=950` chars with `sendMessage` fallback, uploads EXE/IPA separately, and logs `message_id=` without leaking tokens.
+
 ## Instagram & Meta CDN Optimization (ADR-011)
 - Defaults: `instagram_optimization = true` (MTU 1280, TCP MSS 1240 in core, Reels/Stories/Meta CDN), `instagram_direct_bypass = false`.
 - Direct bypass preset (`instagram.com`, `cdninstagram.com`, `fbcdn.net`): Desktop syncs `split_excluded_domains`; iOS syncs `bg_instagram_direct` / `bg_instagram_opt` via App Group and merges Meta domains into bounded IPv4 `excludedRoutes` (`maxDomainLookups = 8`).

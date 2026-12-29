@@ -1,11 +1,14 @@
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use boringtun::noise::{Tunn, TunnResult};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpStream, UdpSocket};
 use tokio::sync::watch;
@@ -15,7 +18,7 @@ use url::Url;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::db::Database;
-use crate::dns_filter;
+use crate::dns_filter::{self, DnsLruCache, DNS_CACHE_MAX_ENTRIES};
 use crate::metrics::{current_rss_mb, TrafficCounters};
 use crate::models::{
     AppSettings, CoreError, DnsProtocol, ProtocolKind, ServerNode, TunnelSnapshot, TunnelStatus,
@@ -27,9 +30,648 @@ const WG_TIMER_INTERVAL_MS: u64 = 250;
 const CONNECT_TIMEOUT_SECS: u64 = 5;
 const IP_CHECK_TIMEOUT_SECS: u64 = 4;
 const DEFAULT_WG_MTU: u16 = 1280;
+const QOS_HIGH_CAPACITY: usize = 32;
+const QOS_NORMAL_CAPACITY: usize = 64;
+const SOCKET_BUF_TIERS: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024];
 
+pub const SLAB_CAPACITY: usize = 128;
+pub const SLAB_SLOT_SIZE: usize = PACKET_BUF_SIZE;
+pub const UDP_BATCH_SIZE: usize = 16;
+pub const DISCONNECT_JOIN_TIMEOUT: Duration = Duration::from_millis(150);
+pub const LOSS_THRESHOLD_PCT: f64 = 10.0;
+pub const DEGRADATION_WINDOW: Duration = Duration::from_secs(5);
 pub const RECONNECT_DELAY_MS: u64 = 3_000;
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Packet Slab, Smart QoS Queue & Socket Tuning
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlabPacket {
+    pub slot: usize,
+    pub len: usize,
+}
+
+/// Pre-allocated contiguous packet buffer slab (`SLAB_CAPACITY * SLAB_SLOT_SIZE` = 512 KiB)
+/// eliminating per-packet heap allocations in the WireGuard data plane hot loop.
+#[derive(Debug)]
+pub struct PacketSlab {
+    storage: Box<[u8]>,
+    capacity: usize,
+    free_list: Vec<usize>,
+    in_use: Vec<bool>,
+}
+
+impl Default for PacketSlab {
+    fn default() -> Self {
+        Self::new(SLAB_CAPACITY)
+    }
+}
+
+impl PacketSlab {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let storage = vec![0u8; cap * SLAB_SLOT_SIZE].into_boxed_slice();
+        let free_list: Vec<usize> = (0..cap).rev().collect();
+        Self {
+            storage,
+            capacity: cap,
+            free_list,
+            in_use: vec![false; cap],
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn available(&self) -> usize {
+        self.free_list.len()
+    }
+
+    pub fn alloc(&mut self) -> Option<usize> {
+        let idx = self.free_list.pop()?;
+        self.in_use[idx] = true;
+        Some(idx)
+    }
+
+    pub fn release(&mut self, slot: usize) {
+        if slot < self.capacity && self.in_use[slot] {
+            self.in_use[slot] = false;
+            self.free_list.push(slot);
+        }
+    }
+
+    pub fn slot(&self, slot: usize) -> &[u8] {
+        let start = slot * SLAB_SLOT_SIZE;
+        &self.storage[start..start + SLAB_SLOT_SIZE]
+    }
+
+    pub fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
+        let start = slot * SLAB_SLOT_SIZE;
+        &mut self.storage[start..start + SLAB_SLOT_SIZE]
+    }
+
+    pub fn write_slot(&mut self, data: &[u8]) -> Option<SlabPacket> {
+        let slot = self.alloc()?;
+        let len = data.len().min(SLAB_SLOT_SIZE);
+        self.slot_mut(slot)[..len].copy_from_slice(&data[..len]);
+        Some(SlabPacket { slot, len })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QosPriority {
+    High,
+    Normal,
+}
+
+/// Classifies an IPv4/IPv6 packet for the 2-tier QoS transmit queue.
+///
+/// `High` priority is assigned to:
+/// - small packets (`<= 128` bytes),
+/// - DNS traffic (UDP/TCP port 53),
+/// - TCP control segments (`SYN`, `FIN`, `RST`),
+/// - pure TCP `ACK` segments with zero payload,
+/// - TLS Handshake / ClientHello records (`0x16 0x03`).
+pub fn classify_ip_packet_priority(ip_packet: &[u8]) -> QosPriority {
+    if ip_packet.len() <= 128 {
+        return QosPriority::High;
+    }
+
+    let version = ip_packet[0] >> 4;
+    match version {
+        4 => classify_ipv4_priority(ip_packet),
+        6 => classify_ipv6_priority(ip_packet),
+        _ => QosPriority::Normal,
+    }
+}
+
+fn classify_ipv4_priority(pkt: &[u8]) -> QosPriority {
+    if pkt.len() < 20 {
+        return QosPriority::High;
+    }
+    let ihl = usize::from(pkt[0] & 0x0F) * 4;
+    if ihl < 20 || pkt.len() < ihl {
+        return QosPriority::Normal;
+    }
+    let total_len = usize::from(u16::from_be_bytes([pkt[2], pkt[3]]));
+    let ip_end = total_len.min(pkt.len());
+    if ip_end < ihl {
+        return QosPriority::Normal;
+    }
+    classify_transport_priority(pkt[9], &pkt[ihl..ip_end])
+}
+
+fn classify_ipv6_priority(pkt: &[u8]) -> QosPriority {
+    if pkt.len() < 40 {
+        return QosPriority::High;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
+    let ip_end = 40usize.saturating_add(payload_len).min(pkt.len());
+    classify_transport_priority(pkt[6], &pkt[40..ip_end])
+}
+
+fn classify_transport_priority(proto: u8, payload: &[u8]) -> QosPriority {
+    match proto {
+        17 if payload.len() >= 8 => {
+            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if src_port == 53 || dst_port == 53 {
+                QosPriority::High
+            } else {
+                QosPriority::Normal
+            }
+        }
+        6 if payload.len() >= 20 => {
+            let src_port = u16::from_be_bytes([payload[0], payload[1]]);
+            let dst_port = u16::from_be_bytes([payload[2], payload[3]]);
+            if src_port == 53 || dst_port == 53 {
+                return QosPriority::High;
+            }
+            let flags = payload[13];
+            // FIN (0x01), SYN (0x02), RST (0x04)
+            if (flags & 0x07) != 0 {
+                return QosPriority::High;
+            }
+            let data_offset = usize::from(payload[12] >> 4) * 4;
+            if data_offset >= 20 && data_offset <= payload.len() {
+                let tcp_payload = &payload[data_offset..];
+                // Pure TCP ACK with zero payload
+                if (flags & 0x10) != 0 && tcp_payload.is_empty() {
+                    return QosPriority::High;
+                }
+                // TLS Handshake / ClientHello record
+                if tcp_payload.len() >= 2 && tcp_payload[0] == 0x16 && tcp_payload[1] == 0x03 {
+                    return QosPriority::High;
+                }
+            }
+            QosPriority::Normal
+        }
+        _ => QosPriority::Normal,
+    }
+}
+
+/// 2-tier bounded transmit queue with strict high-priority draining and anti-bufferbloat
+/// head-drop on the normal bulk queue.
+#[derive(Debug)]
+pub struct QosTxQueue<T> {
+    high: VecDeque<T>,
+    normal: VecDeque<T>,
+    high_cap: usize,
+    normal_cap: usize,
+    dropped_normal: u64,
+}
+
+impl<T> Default for QosTxQueue<T> {
+    fn default() -> Self {
+        Self::new(QOS_HIGH_CAPACITY, QOS_NORMAL_CAPACITY)
+    }
+}
+
+impl<T> QosTxQueue<T> {
+    pub fn new(high_cap: usize, normal_cap: usize) -> Self {
+        let h_cap = high_cap.max(1);
+        let n_cap = normal_cap.max(1);
+        Self {
+            high: VecDeque::with_capacity(h_cap),
+            normal: VecDeque::with_capacity(n_cap),
+            high_cap: h_cap,
+            normal_cap: n_cap,
+            dropped_normal: 0,
+        }
+    }
+
+    /// Enqueues `item` in its priority tier. When the target tier is full, head-drops the oldest
+    /// queued item (anti-bufferbloat) and returns it so callers can recycle slab slots.
+    pub fn push(&mut self, priority: QosPriority, item: T) -> Option<T> {
+        match priority {
+            QosPriority::High => {
+                let evicted = if self.high.len() >= self.high_cap {
+                    self.high.pop_front()
+                } else {
+                    None
+                };
+                self.high.push_back(item);
+                evicted
+            }
+            QosPriority::Normal => {
+                let evicted = if self.normal.len() >= self.normal_cap {
+                    self.dropped_normal = self.dropped_normal.saturating_add(1);
+                    self.normal.pop_front()
+                } else {
+                    None
+                };
+                self.normal.push_back(item);
+                evicted
+            }
+        }
+    }
+
+    /// Re-queues an unsent item at the front of its tier, preserving transmission order.
+    pub fn push_front(&mut self, priority: QosPriority, item: T) -> Option<T> {
+        match priority {
+            QosPriority::High => {
+                let evicted = if self.high.len() >= self.high_cap {
+                    self.high.pop_back()
+                } else {
+                    None
+                };
+                self.high.push_front(item);
+                evicted
+            }
+            QosPriority::Normal => {
+                let evicted = if self.normal.len() >= self.normal_cap {
+                    self.dropped_normal = self.dropped_normal.saturating_add(1);
+                    self.normal.pop_back()
+                } else {
+                    None
+                };
+                self.normal.push_front(item);
+                evicted
+            }
+        }
+    }
+
+    /// Pops the next packet, always draining `High` priority before `Normal`.
+    pub fn pop(&mut self) -> Option<(QosPriority, T)> {
+        if let Some(item) = self.high.pop_front() {
+            return Some((QosPriority::High, item));
+        }
+        self.normal
+            .pop_front()
+            .map(|item| (QosPriority::Normal, item))
+    }
+
+    pub fn pop_normal(&mut self) -> Option<T> {
+        let popped = self.normal.pop_front();
+        if popped.is_some() {
+            self.dropped_normal = self.dropped_normal.saturating_add(1);
+        }
+        popped
+    }
+
+    pub fn len(&self) -> usize {
+        self.high.len() + self.normal.len()
+    }
+
+    pub fn high_len(&self) -> usize {
+        self.high.len()
+    }
+
+    pub fn normal_len(&self) -> usize {
+        self.normal.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.high.is_empty() && self.normal.is_empty()
+    }
+
+    pub fn dropped_normal(&self) -> u64 {
+        self.dropped_normal
+    }
+}
+
+/// Tunes UDP socket receive/send buffers with graceful 4 MiB -> 2 MiB -> 1 MiB fallback.
+pub fn configure_udp_socket(socket: &UdpSocket) {
+    let sock_ref = SockRef::from(socket);
+    for size in SOCKET_BUF_TIERS {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in SOCKET_BUF_TIERS {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
+/// Tunes a TCP stream for low-latency VPN transport: `TCP_NODELAY`, 4/2/1 MiB buffer fallback,
+/// TCP keepalive (60s idle / 15s interval), and `SO_LINGER(0)` for instant RST teardown.
+pub fn configure_tcp_stream(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = SockRef::from(stream);
+    for size in SOCKET_BUF_TIERS {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for size in SOCKET_BUF_TIERS {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(15));
+    let _ = sock_ref.set_tcp_keepalive(&keepalive);
+    let _ = sock_ref.set_linger(Some(Duration::ZERO));
+}
+
+/// Receives up to `UDP_BATCH_SIZE` datagrams from a connected UDP socket into `PacketSlab` slots.
+/// Uses `recvmmsg(2)` on Linux and Android with an automatic `ENOSYS` fallback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn try_recv_udp_batch(
+    udp: &UdpSocket,
+    slab: &mut PacketSlab,
+    out_packets: &mut [SlabPacket],
+) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+
+    let max_batch = out_packets.len().min(UDP_BATCH_SIZE);
+    if max_batch == 0 {
+        return Ok(0);
+    }
+
+    let mut slots = [0usize; UDP_BATCH_SIZE];
+    let mut allocated = 0usize;
+    for slot_dst in slots.iter_mut().take(max_batch) {
+        if let Some(slot) = slab.alloc() {
+            *slot_dst = slot;
+            allocated += 1;
+        } else {
+            break;
+        }
+    }
+    if allocated == 0 {
+        return Err(io::Error::other("packet slab exhausted"));
+    }
+
+    let mut iovecs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let base_ptr = slab.storage.as_mut_ptr();
+
+    for (iov, &slot) in iovecs.iter_mut().zip(slots.iter()).take(allocated) {
+        // SAFETY: Every `slot` returned by `slab.alloc()` is unique and `< slab.capacity`,
+        // so each `[slot * SLAB_SLOT_SIZE .. (slot + 1) * SLAB_SLOT_SIZE]` slice is disjoint.
+        let ptr = unsafe { base_ptr.add(slot * SLAB_SLOT_SIZE) };
+        *iov = libc::iovec {
+            iov_base: ptr.cast::<libc::c_void>(),
+            iov_len: SLAB_SLOT_SIZE,
+        };
+    }
+
+    for (mhdr, iov) in msgs.iter_mut().zip(iovecs.iter_mut()).take(allocated) {
+        mhdr.msg_hdr.msg_iov = std::ptr::from_mut(iov);
+        mhdr.msg_hdr.msg_iovlen = 1;
+    }
+
+    let recv_res = udp.try_io(tokio::io::Interest::READABLE, || {
+        let fd = udp.as_raw_fd();
+        // SAFETY: `msgs[..allocated]` reference `iovecs[..allocated]` which remain pinned on
+        // the stack and point to disjoint writable `SLAB_SLOT_SIZE` buffers in `slab.storage`.
+        let rc = unsafe {
+            libc::recvmmsg(
+                fd,
+                msgs.as_mut_ptr(),
+                allocated as libc::c_uint,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    });
+
+    match recv_res {
+        Ok(count) => {
+            let received = count.min(allocated);
+            for ((dst, mhdr), &slot) in out_packets
+                .iter_mut()
+                .zip(msgs.iter())
+                .zip(slots.iter())
+                .take(received)
+            {
+                let len = (mhdr.msg_len as usize).min(SLAB_SLOT_SIZE);
+                *dst = SlabPacket { slot, len };
+            }
+            for &slot in &slots[received..allocated] {
+                slab.release(slot);
+            }
+            Ok(received)
+        }
+        Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+            for &slot in &slots[1..allocated] {
+                slab.release(slot);
+            }
+            let first_slot = slots[0];
+            match udp.try_recv(slab.slot_mut(first_slot)) {
+                Ok(len) => {
+                    out_packets[0] = SlabPacket {
+                        slot: first_slot,
+                        len,
+                    };
+                    Ok(1)
+                }
+                Err(fallback_err) => {
+                    slab.release(first_slot);
+                    Err(fallback_err)
+                }
+            }
+        }
+        Err(err) => {
+            for &slot in &slots[..allocated] {
+                slab.release(slot);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Non-Linux/Android fallback receiving a single datagram into a `PacketSlab` slot.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn try_recv_udp_batch(
+    udp: &UdpSocket,
+    slab: &mut PacketSlab,
+    out_packets: &mut [SlabPacket],
+) -> io::Result<usize> {
+    if out_packets.is_empty() {
+        return Ok(0);
+    }
+    let slot = slab
+        .alloc()
+        .ok_or_else(|| io::Error::other("packet slab exhausted"))?;
+    match udp.try_recv(slab.slot_mut(slot)) {
+        Ok(len) => {
+            out_packets[0] = SlabPacket { slot, len };
+            Ok(1)
+        }
+        Err(err) => {
+            slab.release(slot);
+            Err(err)
+        }
+    }
+}
+
+/// Sends up to `UDP_BATCH_SIZE` datagrams from `PacketSlab` slots over a connected UDP socket.
+/// Uses `sendmmsg(2)` on Linux and Android with an automatic `ENOSYS` fallback.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn try_send_udp_batch(
+    udp: &UdpSocket,
+    slab: &PacketSlab,
+    packets: &[SlabPacket],
+) -> io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+
+    let count = packets.len().min(UDP_BATCH_SIZE);
+    if count == 0 {
+        return Ok(0);
+    }
+
+    let mut iovecs: [libc::iovec; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+    let mut msgs: [libc::mmsghdr; UDP_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+
+    for (iov, pkt) in iovecs.iter_mut().zip(packets.iter()).take(count) {
+        let slice = &slab.slot(pkt.slot)[..pkt.len.min(SLAB_SLOT_SIZE)];
+        *iov = libc::iovec {
+            iov_base: slice.as_ptr().cast::<libc::c_void>().cast_mut(),
+            iov_len: slice.len(),
+        };
+    }
+
+    for (mhdr, iov) in msgs.iter_mut().zip(iovecs.iter_mut()).take(count) {
+        mhdr.msg_hdr.msg_iov = std::ptr::from_mut(iov);
+        mhdr.msg_hdr.msg_iovlen = 1;
+    }
+
+    let send_res = udp.try_io(tokio::io::Interest::WRITABLE, || {
+        let fd = udp.as_raw_fd();
+        // SAFETY: `msgs[..count]` reference `iovecs[..count]`, each pointing to a valid
+        // readable slice inside `slab` for the duration of the `sendmmsg` call.
+        let rc = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), count as libc::c_uint, 0) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    });
+
+    match send_res {
+        Ok(sent) => Ok(sent.min(count)),
+        Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+            let first = packets[0];
+            let slice = &slab.slot(first.slot)[..first.len.min(SLAB_SLOT_SIZE)];
+            udp.try_send(slice)?;
+            Ok(1)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Non-Linux/Android fallback sending a single datagram from a `PacketSlab` slot.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn try_send_udp_batch(
+    udp: &UdpSocket,
+    slab: &PacketSlab,
+    packets: &[SlabPacket],
+) -> io::Result<usize> {
+    let Some(first) = packets.first() else {
+        return Ok(0);
+    };
+    let slice = &slab.slot(first.slot)[..first.len.min(SLAB_SLOT_SIZE)];
+    udp.try_send(slice)?;
+    Ok(1)
+}
+
+// ---------------------------------------------------------------------------
+// Degradation Monitor & Failover Node Selection
+// ---------------------------------------------------------------------------
+
+/// Monitors sustained tunnel packet loss and triggers failover once loss remains at or above
+/// `LOSS_THRESHOLD_PCT` (10%) continuously for `DEGRADATION_WINDOW` (5 seconds).
+#[derive(Debug, Clone)]
+pub struct DegradationMonitor {
+    loss_threshold_pct: f64,
+    window: Duration,
+    degraded_since: Option<Instant>,
+}
+
+impl Default for DegradationMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DegradationMonitor {
+    pub fn new() -> Self {
+        Self {
+            loss_threshold_pct: LOSS_THRESHOLD_PCT,
+            window: DEGRADATION_WINDOW,
+            degraded_since: None,
+        }
+    }
+
+    pub fn with_thresholds(loss_threshold_pct: f64, window: Duration) -> Self {
+        Self {
+            loss_threshold_pct,
+            window,
+            degraded_since: None,
+        }
+    }
+
+    pub fn record_loss_pct(&mut self, loss_pct: f64) -> bool {
+        self.record_loss_pct_at(loss_pct, Instant::now())
+    }
+
+    pub fn record_loss_pct_at(&mut self, loss_pct: f64, now: Instant) -> bool {
+        if loss_pct >= self.loss_threshold_pct {
+            match self.degraded_since {
+                Some(since) => now.saturating_duration_since(since) >= self.window,
+                None => {
+                    self.degraded_since = Some(now);
+                    false
+                }
+            }
+        } else {
+            self.degraded_since = None;
+            false
+        }
+    }
+
+    pub fn record_counts_at(&mut self, sent: u64, lost: u64, now: Instant) -> bool {
+        if sent == 0 {
+            return false;
+        }
+        let loss_pct = (lost.min(sent) as f64 / sent as f64) * 100.0;
+        self.record_loss_pct_at(loss_pct, now)
+    }
+
+    pub fn is_degraded(&self) -> bool {
+        self.degraded_since.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.degraded_since = None;
+    }
+}
+
+/// Picks the best failover node from `candidates`, excluding `current_node_id`,
+/// preferring `media_ready` nodes first and then the lowest measured latency.
+pub fn select_next_failover_node(
+    candidates: &[ServerNode],
+    current_node_id: Option<&str>,
+) -> Option<ServerNode> {
+    candidates
+        .iter()
+        .filter(|node| current_node_id != Some(node.id.as_str()))
+        .min_by(|a, b| {
+            b.media_ready
+                .cmp(&a.media_ready)
+                .then_with(|| {
+                    a.ping_ms
+                        .unwrap_or(u32::MAX)
+                        .cmp(&b.ping_ms.unwrap_or(u32::MAX))
+                })
+                .then_with(|| b.is_favorite.cmp(&a.is_favorite))
+                .then_with(|| a.id.cmp(&b.id))
+        })
+        .cloned()
+}
 
 pub fn is_dry_run_mode() -> bool {
     std::env::var("BLUEGUARD_DRY_RUN")
@@ -500,6 +1142,33 @@ struct WireGuardLoopOptions {
     block_ipv6: bool,
 }
 
+fn alloc_tx_slot(slab: &mut PacketSlab, tx_queue: &mut QosTxQueue<SlabPacket>) -> Option<usize> {
+    if let Some(slot) = slab.alloc() {
+        return Some(slot);
+    }
+    tx_queue.pop_normal().map(|evicted| evicted.slot)
+}
+
+fn enqueue_wg_packet(
+    slab: &mut PacketSlab,
+    tx_queue: &mut QosTxQueue<SlabPacket>,
+    priority: QosPriority,
+    packet: &mut [u8],
+    warp_reserved: Option<[u8; 3]>,
+) {
+    if let Some(reserved) = warp_reserved {
+        let _ = warp::apply_warp_reserved_header(packet, reserved);
+    }
+    let Some(slot) = alloc_tx_slot(slab, tx_queue) else {
+        return;
+    };
+    let len = packet.len().min(SLAB_SLOT_SIZE);
+    slab.slot_mut(slot)[..len].copy_from_slice(&packet[..len]);
+    if let Some(evicted) = tx_queue.push(priority, SlabPacket { slot, len }) {
+        slab.release(evicted.slot);
+    }
+}
+
 async fn run_wireguard_loop(
     cfg: WireGuardConfig,
     mut tun: TunDevice,
@@ -515,10 +1184,15 @@ async fn run_wireguard_loop(
     } = opts;
     let mut tunn = build_boringtun(&cfg);
     let mut tun_read_buf = Box::new([0u8; PACKET_BUF_SIZE]);
-    let mut udp_recv_buf = Box::new([0u8; PACKET_BUF_SIZE]);
-    let mut wg_enc_buf = Box::new([0u8; PACKET_BUF_SIZE]);
     let mut wg_dec_buf = Box::new([0u8; PACKET_BUF_SIZE]);
     let mut timer_buf = Box::new([0u8; PACKET_BUF_SIZE]);
+    let mut slab = PacketSlab::new(SLAB_CAPACITY);
+    let mut tx_queue: QosTxQueue<SlabPacket> =
+        QosTxQueue::new(QOS_HIGH_CAPACITY, QOS_NORMAL_CAPACITY);
+    let dns_cache = DnsLruCache::new(DNS_CACHE_MAX_ENTRIES);
+    let mut rx_batch = [SlabPacket::default(); UDP_BATCH_SIZE];
+    let mut tx_items = [(QosPriority::Normal, SlabPacket::default()); UDP_BATCH_SIZE];
+    let mut tx_pkts = [SlabPacket::default(); UDP_BATCH_SIZE];
     let warp_reserved = cfg.warp_reserved;
     let ipv4_only = block_ipv6 || !cfg.addresses.iter().any(|a| a.contains(':'));
     let block_quic = dns_filter::should_block_quic_udp443(
@@ -556,18 +1230,25 @@ async fn run_wireguard_loop(
             return;
         }
     };
+    configure_udp_socket(&udp);
+    if let Err(err) = udp.connect(peer_addr).await {
+        warn!("wireguard udp connect failed: {err}");
+        let _ = shutdown_rx.changed().await;
+        return;
+    }
 
     let mut tick = tokio::time::interval(Duration::from_millis(WG_TIMER_INTERVAL_MS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Kick off initial handshake packet.
+    // Kick off initial handshake packet with high QoS priority.
     if let TunnResult::WriteToNetwork(packet) = tunn.update_timers(&mut *timer_buf) {
-        if let Some(reserved) = warp_reserved {
-            let _ = warp::apply_warp_reserved_header(packet, reserved);
-        }
-        if let Ok(sent) = udp.send_to(packet, peer_addr).await {
-            metrics.add_tx(sent as u64);
-        }
+        enqueue_wg_packet(
+            &mut slab,
+            &mut tx_queue,
+            QosPriority::High,
+            packet,
+            warp_reserved,
+        );
     }
 
     loop {
@@ -581,12 +1262,13 @@ async fn run_wireguard_loop(
             _ = tick.tick() => {
                 match tunn.update_timers(&mut *timer_buf) {
                     TunnResult::WriteToNetwork(packet) => {
-                        if let Some(reserved) = warp_reserved {
-                            let _ = warp::apply_warp_reserved_header(packet, reserved);
-                        }
-                        if let Ok(sent) = udp.send_to(packet, peer_addr).await {
-                            metrics.add_tx(sent as u64);
-                        }
+                        enqueue_wg_packet(
+                            &mut slab,
+                            &mut tx_queue,
+                            QosPriority::High,
+                            packet,
+                            warp_reserved,
+                        );
                     }
                     TunnResult::Err(err) => {
                         debug!("wireguard timer error: {err:?}");
@@ -594,39 +1276,102 @@ async fn run_wireguard_loop(
                     _ => {}
                 }
             }
-            udp_res = udp.recv_from(&mut *udp_recv_buf) => {
-                match udp_res {
-                    Ok((len, src_addr)) => {
-                        metrics.add_rx(len as u64);
-                        let datagram = &mut udp_recv_buf[..len];
-                        if warp_reserved.is_some() {
-                            let _ = warp::strip_warp_reserved_header(datagram);
+            ready = udp.writable(), if !tx_queue.is_empty() => {
+                if let Err(err) = ready {
+                    debug!("wireguard udp writable error: {err}");
+                    continue;
+                }
+                let mut popped = 0usize;
+                for (item_dst, pkt_dst) in tx_items.iter_mut().zip(tx_pkts.iter_mut()) {
+                    if let Some((prio, pkt)) = tx_queue.pop() {
+                        *item_dst = (prio, pkt);
+                        *pkt_dst = pkt;
+                        popped += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if popped == 0 {
+                    continue;
+                }
+                match try_send_udp_batch(&udp, &slab, &tx_pkts[..popped]) {
+                    Ok(sent) => {
+                        for pkt in &tx_pkts[..sent] {
+                            metrics.add_tx(pkt.len as u64);
+                            slab.release(pkt.slot);
                         }
-                        match tunn.decapsulate(
-                            Some(src_addr.ip()),
-                            datagram,
-                            &mut *wg_dec_buf,
-                        ) {
-                            TunnResult::WriteToNetwork(packet) => {
-                                if let Some(reserved) = warp_reserved {
-                                    let _ = warp::apply_warp_reserved_header(packet, reserved);
-                                }
-                                if let Ok(sent) = udp.send_to(packet, peer_addr).await {
-                                    metrics.add_tx(sent as u64);
-                                }
+                        for &(prio, pkt) in tx_items[sent..popped].iter().rev() {
+                            if let Some(evicted) = tx_queue.push_front(prio, pkt) {
+                                slab.release(evicted.slot);
                             }
-                            TunnResult::WriteToTunnelV4(packet, _)
-                            | TunnResult::WriteToTunnelV6(packet, _) => {
-                                if let Err(err) = tun.write_packet(packet).await {
-                                    warn!("tun write failed: {err}");
-                                }
-                            }
-                            TunnResult::Err(err) => {
-                                debug!("wireguard decapsulate error: {err:?}");
-                            }
-                            TunnResult::Done => {}
                         }
                     }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        for &(prio, pkt) in tx_items[..popped].iter().rev() {
+                            if let Some(evicted) = tx_queue.push_front(prio, pkt) {
+                                slab.release(evicted.slot);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        debug!("wireguard udp send error: {err}");
+                        for pkt in &tx_pkts[..popped] {
+                            slab.release(pkt.slot);
+                        }
+                    }
+                }
+            }
+            ready = udp.readable() => {
+                if let Err(err) = ready {
+                    debug!("wireguard udp readable error: {err}");
+                    continue;
+                }
+                match try_recv_udp_batch(&udp, &mut slab, &mut rx_batch) {
+                    Ok(count) => {
+                        for pkt_ref in rx_batch.iter().copied().take(count) {
+                            metrics.add_rx(pkt_ref.len as u64);
+                            let dec_res = {
+                                let datagram = &mut slab.slot_mut(pkt_ref.slot)[..pkt_ref.len];
+                                if warp_reserved.is_some() {
+                                    let _ = warp::strip_warp_reserved_header(datagram);
+                                }
+                                tunn.decapsulate(Some(peer_addr.ip()), datagram, &mut *wg_dec_buf)
+                            };
+                            slab.release(pkt_ref.slot);
+
+                            match dec_res {
+                                TunnResult::WriteToNetwork(packet) => {
+                                    enqueue_wg_packet(
+                                        &mut slab,
+                                        &mut tx_queue,
+                                        QosPriority::High,
+                                        packet,
+                                        warp_reserved,
+                                    );
+                                }
+                                TunnResult::WriteToTunnelV4(packet, _) => {
+                                    if let Some(dns_resp) =
+                                        dns_filter::extract_ipv4_udp_dns_response(packet)
+                                    {
+                                        dns_cache.put(dns_resp);
+                                    }
+                                    if let Err(err) = tun.write_packet(packet).await {
+                                        warn!("tun write failed: {err}");
+                                    }
+                                }
+                                TunnResult::WriteToTunnelV6(packet, _) => {
+                                    if let Err(err) = tun.write_packet(packet).await {
+                                        warn!("tun write failed: {err}");
+                                    }
+                                }
+                                TunnResult::Err(err) => {
+                                    debug!("wireguard decapsulate error: {err:?}");
+                                }
+                                TunnResult::Done => {}
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
                     Err(err) => {
                         debug!("wireguard udp recv error: {err}");
                     }
@@ -659,19 +1404,58 @@ async fn run_wireguard_loop(
                             }
                             let _ = dns_filter::clamp_tcp_syn_mss(pkt, dns_filter::TCP_MSS_CLAMP);
                         }
-                        match tunn.encapsulate(pkt, &mut *wg_enc_buf) {
+
+                        if let Some(dns_query) = dns_filter::extract_ipv4_udp_dns_query(pkt) {
+                            if instagram_optimization && dns_filter::is_aaaa_query(dns_query) {
+                                if let Some(noerror) =
+                                    dns_filter::build_empty_noerror_aaaa_response(dns_query)
+                                {
+                                    if let Some(reply_ip) =
+                                        dns_filter::build_ipv4_udp_dns_reply(pkt, &noerror)
+                                    {
+                                        if let Err(err) = tun.write_packet(&reply_ip).await {
+                                            debug!("local aaaa dns write failed: {err}");
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(cached_dns) = dns_cache.get(dns_query) {
+                                if let Some(reply_ip) =
+                                    dns_filter::build_ipv4_udp_dns_reply(pkt, &cached_dns)
+                                {
+                                    if let Err(err) = tun.write_packet(&reply_ip).await {
+                                        debug!("local cached dns write failed: {err}");
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        let priority = classify_ip_packet_priority(pkt);
+                        let Some(slot) = alloc_tx_slot(&mut slab, &mut tx_queue) else {
+                            continue;
+                        };
+                        let enc_len = match tunn.encapsulate(pkt, slab.slot_mut(slot)) {
                             TunnResult::WriteToNetwork(packet) => {
                                 if let Some(reserved) = warp_reserved {
                                     let _ = warp::apply_warp_reserved_header(packet, reserved);
                                 }
-                                if let Ok(sent) = udp.send_to(packet, peer_addr).await {
-                                    metrics.add_tx(sent as u64);
-                                }
+                                Some(packet.len())
                             }
                             TunnResult::Err(err) => {
                                 debug!("wireguard encapsulate error: {err:?}");
+                                None
                             }
-                            _ => {}
+                            _ => None,
+                        };
+                        if let Some(enc_len) = enc_len {
+                            let item = SlabPacket { slot, len: enc_len };
+                            if let Some(evicted) = tx_queue.push(priority, item) {
+                                slab.release(evicted.slot);
+                            }
+                        } else {
+                            slab.release(slot);
                         }
                     }
                     Ok(_) => {}
@@ -804,7 +1588,7 @@ impl VlessTransport {
         .await
         .map_err(|_| CoreError::Timeout(format!("VLESS connect timeout for {target}")))?
         .map_err(|err| CoreError::Network(format!("VLESS connect failed for {target}: {err}")))?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
 
         let header = self.encode_request_header("1.1.1.1", 443);
         stream
@@ -964,7 +1748,7 @@ impl ShadowsocksTransport {
         .map_err(|err| {
             CoreError::Network(format!("Shadowsocks connect failed for {target}: {err}"))
         })?;
-        let _ = stream.set_nodelay(true);
+        configure_tcp_stream(&stream);
 
         let frame = Self::encode_target_frame("1.1.1.1", 443);
         stream
@@ -1120,6 +1904,7 @@ impl OpenVpnTransport {
             .map_err(|err| {
                 CoreError::Network(format!("OpenVPN TCP connect failed for {endpoint}: {err}"))
             })?;
+            configure_tcp_stream(&stream);
 
             let len_prefix = (init_pkt.len() as u16).to_be_bytes();
             stream
@@ -1161,6 +1946,7 @@ impl OpenVpnTransport {
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             };
             let udp = UdpSocket::bind(bind_addr).await.map_err(CoreError::Io)?;
+            configure_udp_socket(&udp);
             let sent = udp
                 .send_to(&init_pkt, peer_addr)
                 .await
@@ -1750,6 +2536,7 @@ pub struct TunnelManager {
     metrics: Arc<TrafficCounters>,
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    active_flag: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "android")]
@@ -1786,7 +2573,23 @@ impl TunnelManager {
             metrics: Arc::new(TrafficCounters::new()),
             shutdown_tx: Mutex::new(None),
             worker: Mutex::new(None),
+            active_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_flag.load(Ordering::Acquire)
+    }
+
+    pub fn active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.active_flag)
+    }
+
+    pub fn active_server_id(&self) -> Option<String> {
+        self.lock_state()
+            .active_server
+            .as_ref()
+            .map(|node| node.id.clone())
     }
 
     fn lock_state(&self) -> MutexGuard<'_, TunnelInner> {
@@ -1849,6 +2652,7 @@ impl TunnelManager {
         let backend = Self::parse_backend(&node)?;
         let split_filter = SplitTunnelFilter::from_settings(&settings);
 
+        self.active_flag.store(true, Ordering::Release);
         self.metrics.reset();
         {
             let mut inner = self.lock_state();
@@ -1971,6 +2775,7 @@ impl TunnelManager {
     }
 
     fn record_error(&self, err: &CoreError) {
+        self.active_flag.store(false, Ordering::Release);
         let mut inner = self.lock_state();
         inner.status = TunnelStatus::Error(err.to_string());
         inner.connected_at = None;
@@ -1990,7 +2795,7 @@ impl TunnelManager {
         let handle = self.lock_worker().take();
         if let Some(h) = handle {
             let abort_handle = h.abort_handle();
-            if tokio::time::timeout(Duration::from_secs(2), h)
+            if tokio::time::timeout(DISCONNECT_JOIN_TIMEOUT, h)
                 .await
                 .is_err()
             {
@@ -2010,6 +2815,7 @@ impl TunnelManager {
             inner.kill_switch_active = false;
         }
 
+        self.active_flag.store(false, Ordering::Release);
         self.metrics.reset();
         Ok(self.snapshot())
     }
@@ -2240,5 +3046,174 @@ mod tests {
         assert_eq!(disconnected.status, TunnelStatus::Disconnected);
         assert!(!disconnected.kill_switch_active);
         assert!(disconnected.active_server.is_none());
+        assert!(!mgr.is_active());
+    }
+
+    fn make_ipv4_tcp_packet(src_port: u16, dst_port: u16, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let tcp_hdr_len = 20;
+        let total_len = 20 + tcp_hdr_len + payload.len();
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[9] = 6; // TCP
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[32] = ((tcp_hdr_len / 4) as u8) << 4;
+        pkt[33] = flags;
+        pkt[20 + tcp_hdr_len..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn make_ipv4_udp_packet(src_port: u16, dst_port: u16, payload_len: usize) -> Vec<u8> {
+        let udp_len = 8 + payload_len;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        pkt[9] = 17; // UDP
+        pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+        pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+        pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn qos_queue_prioritizes_dns_syn_ack_over_bulk() {
+        const { assert!(SLAB_CAPACITY == 128) };
+        const { assert!(SLAB_SLOT_SIZE == 4096) };
+
+        let bulk_pkt = make_ipv4_tcp_packet(50000, 443, 0x18, &[0xAB; 1200]);
+        let dns_pkt = make_ipv4_udp_packet(50001, 53, 180);
+        let syn_pkt = make_ipv4_tcp_packet(50002, 443, 0x02, &[0x00; 160]);
+        let pure_ack_pkt = make_ipv4_tcp_packet(50003, 443, 0x10, &[]);
+        let mut tls_payload = vec![0u8; 160];
+        tls_payload[0] = 0x16;
+        tls_payload[1] = 0x03;
+        tls_payload[2] = 0x01;
+        let tls_hello_pkt = make_ipv4_tcp_packet(50004, 443, 0x18, &tls_payload);
+
+        assert_eq!(classify_ip_packet_priority(&bulk_pkt), QosPriority::Normal);
+        assert_eq!(classify_ip_packet_priority(&dns_pkt), QosPriority::High);
+        assert_eq!(classify_ip_packet_priority(&syn_pkt), QosPriority::High);
+        assert_eq!(classify_ip_packet_priority(&pure_ack_pkt), QosPriority::High);
+        assert_eq!(classify_ip_packet_priority(&tls_hello_pkt), QosPriority::High);
+
+        let mut slab = PacketSlab::new(SLAB_CAPACITY);
+        let mut queue: QosTxQueue<(&str, SlabPacket)> = QosTxQueue::new(8, 2);
+
+        // Fill bulk normal queue past capacity to verify anti-bufferbloat head-drop.
+        for label in ["bulk-1", "bulk-2", "bulk-3"] {
+            let sp = slab.write_slot(&bulk_pkt).unwrap();
+            if let Some((_, evicted)) = queue.push(QosPriority::Normal, (label, sp)) {
+                slab.release(evicted.slot);
+            }
+        }
+        assert_eq!(queue.dropped_normal(), 1);
+        assert_eq!(queue.normal_len(), 2);
+
+        // Push high-priority packets after bulk traffic.
+        for (label, pkt) in [
+            ("dns", &dns_pkt),
+            ("syn", &syn_pkt),
+            ("ack", &pure_ack_pkt),
+            ("tls", &tls_hello_pkt),
+        ] {
+            let sp = slab.write_slot(pkt).unwrap();
+            let prio = classify_ip_packet_priority(pkt);
+            assert_eq!(prio, QosPriority::High);
+            assert!(queue.push(prio, (label, sp)).is_none());
+        }
+
+        let mut drained = Vec::new();
+        while let Some((_prio, (label, sp))) = queue.pop() {
+            drained.push(label);
+            slab.release(sp.slot);
+        }
+
+        assert_eq!(drained, vec!["dns", "syn", "ack", "tls", "bulk-2", "bulk-3"]);
+        assert_eq!(slab.available(), SLAB_CAPACITY);
+    }
+
+    #[tokio::test]
+    async fn disconnect_completes_without_blocking_and_keeps_3s_reconnect_delay() {
+        assert_eq!(RECONNECT_DELAY, Duration::from_secs(3));
+        assert_eq!(RECONNECT_DELAY_MS, 3_000);
+        assert_eq!(DISCONNECT_JOIN_TIMEOUT, Duration::from_millis(150));
+
+        let db = Arc::new(Database::open(Path::new(":memory:")).unwrap());
+        let mgr = TunnelManager::new(db);
+        mgr.active_flag.store(true, Ordering::Release);
+        assert!(mgr.is_active());
+
+        // Simulate a stalled worker that ignores shutdown and never completes on its own.
+        let stalled = tokio::spawn(async {
+            std::future::pending::<()>().await;
+        });
+        *mgr.lock_worker() = Some(stalled);
+
+        let started = Instant::now();
+        let snap = mgr.disconnect().await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(snap.status, TunnelStatus::Disconnected);
+        assert!(!mgr.is_active());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "disconnect should abort stalled worker after 150ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn degradation_monitor_triggers_after_5s_and_picks_next_media_node() {
+        const { assert!(DEGRADATION_WINDOW.as_secs() == 5) };
+        assert!((LOSS_THRESHOLD_PCT - 10.0).abs() < f64::EPSILON);
+
+        let mut monitor = DegradationMonitor::new();
+        let t0 = Instant::now();
+
+        assert!(!monitor.record_loss_pct_at(15.0, t0));
+        assert!(monitor.is_degraded());
+        assert!(!monitor.record_loss_pct_at(15.0, t0 + Duration::from_secs(4)));
+
+        // Recovery below threshold resets the degradation window.
+        assert!(!monitor.record_loss_pct_at(2.0, t0 + Duration::from_millis(4500)));
+        assert!(!monitor.is_degraded());
+
+        // Continuous >= 10% loss for 5s triggers failover.
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!monitor.record_loss_pct_at(12.0, t1));
+        assert!(!monitor.record_loss_pct_at(12.0, t1 + Duration::from_secs(4)));
+        assert!(monitor.record_loss_pct_at(12.0, t1 + Duration::from_secs(5)));
+
+        let make_candidate = |id: &str, media_ready: bool, ping_ms: Option<u32>| ServerNode {
+            id: id.to_string(),
+            name: id.to_string(),
+            country_code: "NL".to_string(),
+            country_name: "Netherlands".to_string(),
+            city: "Amsterdam".to_string(),
+            host: "198.51.100.10".to_string(),
+            port: 51820,
+            protocol: ProtocolKind::WireGuard,
+            ping_ms,
+            speed_mbps: None,
+            load_pct: None,
+            is_favorite: false,
+            source: "test".to_string(),
+            raw_config: String::new(),
+            public_key: None,
+            last_checked_unix: 0,
+            media_ready,
+        };
+
+        let candidates = vec![
+            make_candidate("current-warp", true, Some(10)),
+            make_candidate("fast-non-media", false, Some(15)),
+            make_candidate("media-slow", true, Some(90)),
+            make_candidate("media-fast", true, Some(35)),
+        ];
+
+        let next = select_next_failover_node(&candidates, Some("current-warp")).unwrap();
+        assert_eq!(next.id, "media-fast");
+        assert!(next.media_ready);
     }
 }

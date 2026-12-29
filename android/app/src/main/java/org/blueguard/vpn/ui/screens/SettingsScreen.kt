@@ -543,8 +543,8 @@ fun SettingsScreen(
 
             SettingsCard(title = "Приложения без VPN и автопауза") {
                 ToggleRow(
-                    title = "Отключать VPN в выбранных приложениях",
-                    subtitle = "Выбранные приложения всегда идут мимо туннеля и ставят VPN на паузу при открытии",
+                    title = "Автопауза VPN в выбранных приложениях",
+                    subtitle = "По умолчанию выключено: выбранные приложения мгновенно идут мимо VPN (Split Tunneling) без обрыва туннеля. Если включить — VPN будет полностью ставиться на паузу при входе в них.",
                     checked = autoPauseEnabled,
                     onCheckedChange = { checked ->
                         autoPauseEnabled = checked

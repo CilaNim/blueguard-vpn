@@ -51,6 +51,7 @@ import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -66,7 +67,8 @@ class BlueGuardVpnService : VpnService() {
         STOPPED,
         RESUMED_FROM_PAYMENT,
         NETWORK_CHANGED,
-        PROCESS_DIED
+        PROCESS_DIED,
+        DEGRADED_FAILOVER
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -74,6 +76,11 @@ class BlueGuardVpnService : VpnService() {
     private val engineLock = Any()
     private val processGeneration = AtomicLong(0L)
     private val networkChangePending = AtomicBoolean(false)
+    private val failedServerIds = ConcurrentHashMap.newKeySet<String>()
+    private val consecutiveProbeFailures = AtomicInteger(0)
+    private val degradationProbeRunning = AtomicBoolean(false)
+    private val failoverPending = AtomicBoolean(false)
+    private val lastDegradationProbeAt = AtomicLong(0L)
     private val availablePhysicalNetworks = ConcurrentHashMap.newKeySet<Network>()
     private val statePrefs by lazy { getSharedPreferences(PREFS_NAME, MODE_PRIVATE) }
 
@@ -111,7 +118,6 @@ class BlueGuardVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        activeServerId = loadPersistedActiveServerId()
         ensureNotificationChannel()
     }
 
@@ -121,12 +127,15 @@ class BlueGuardVpnService : VpnService() {
                 userDisconnectRequested = true
                 pausedForPayment = false
                 activeServerId = null
-                persistActiveServerId(null)
-                PaymentApps.resetForegroundState()
+                failoverPending.set(false)
                 val previousJob = activeJob
                 previousJob?.cancel()
                 activeJob = serviceScope.launch {
                     previousJob?.cancelAndJoin()
+                    if (userDisconnectRequested) {
+                        persistActiveServerId(null)
+                        PaymentApps.resetForegroundState()
+                    }
                     unregisterNetworkCallback()
                     stopAllEngines()
                     VpnRuntimeState.setDisconnected()
@@ -148,8 +157,11 @@ class BlueGuardVpnService : VpnService() {
                 activeServerId = serverId
                 autoDirectDnsForSession = false
                 autoDnsFallbackPending.set(false)
-                persistActiveServerId(serverId)
-                PaymentApps.resetForegroundState()
+                failedServerIds.clear()
+                consecutiveProbeFailures.set(0)
+                degradationProbeRunning.set(false)
+                failoverPending.set(false)
+                lastDegradationProbeAt.set(0L)
                 promoteToForeground(
                     title = getString(R.string.app_name),
                     text = getString(R.string.vpn_notification_connecting)
@@ -158,6 +170,11 @@ class BlueGuardVpnService : VpnService() {
                 previousJob?.cancel()
                 activeJob = serviceScope.launch {
                     previousJob?.cancelAndJoin()
+                    if (userDisconnectRequested || activeServerId != serverId) {
+                        return@launch
+                    }
+                    persistActiveServerId(serverId)
+                    PaymentApps.resetForegroundState()
                     runPersistentVpnLoop(serverId)
                 }
                 return START_STICKY
@@ -174,14 +191,21 @@ class BlueGuardVpnService : VpnService() {
             }
 
             else -> {
-                val savedId = activeServerId ?: loadPersistedActiveServerId()
-                if (!userDisconnectRequested && !savedId.isNullOrBlank()) {
-                    if (VpnService.prepare(this) != null) {
+                val cachedId = activeServerId
+                val previousJob = activeJob
+                previousJob?.cancel()
+                activeJob = serviceScope.launch {
+                    val savedId = cachedId ?: loadPersistedActiveServerId()
+                    if (userDisconnectRequested || savedId.isNullOrBlank()) {
+                        stopSelf()
+                        return@launch
+                    }
+                    if (VpnService.prepare(this@BlueGuardVpnService) != null) {
                         activeServerId = null
                         persistActiveServerId(null)
                         VpnRuntimeState.setDisconnected()
                         stopSelf()
-                        return START_NOT_STICKY
+                        return@launch
                     }
                     activeServerId = savedId
                     pausedForPayment = false
@@ -190,16 +214,12 @@ class BlueGuardVpnService : VpnService() {
                         title = getString(R.string.app_name),
                         text = getString(R.string.vpn_notification_connecting)
                     )
-                    val previousJob = activeJob
-                    previousJob?.cancel()
-                    activeJob = serviceScope.launch {
-                        previousJob?.cancelAndJoin()
+                    previousJob?.cancelAndJoin()
+                    if (!userDisconnectRequested && activeServerId == savedId) {
                         runPersistentVpnLoop(savedId)
                     }
-                    return START_STICKY
                 }
-                stopSelf()
-                return START_NOT_STICKY
+                return START_STICKY
             }
         }
     }
@@ -208,12 +228,15 @@ class BlueGuardVpnService : VpnService() {
         userDisconnectRequested = true
         pausedForPayment = false
         activeServerId = null
-        persistActiveServerId(null)
-        PaymentApps.resetForegroundState()
+        failoverPending.set(false)
         val previousJob = activeJob
         previousJob?.cancel()
         activeJob = serviceScope.launch {
             previousJob?.cancelAndJoin()
+            if (userDisconnectRequested) {
+                persistActiveServerId(null)
+                PaymentApps.resetForegroundState()
+            }
             unregisterNetworkCallback()
             stopAllEngines()
             VpnRuntimeState.setDisconnected()
@@ -235,7 +258,8 @@ class BlueGuardVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private suspend fun runPersistentVpnLoop(serverId: String) {
+    private suspend fun runPersistentVpnLoop(initialServerId: String) {
+        var currentServerId = initialServerId
         while (serviceScope.isActive && !userDisconnectRequested) {
             try {
                 if (!ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) {
@@ -246,7 +270,7 @@ class BlueGuardVpnService : VpnService() {
                 val dbFile = File(filesDir, "blueguard.db")
                 NativeBridge.initEngine(dbFile.absolutePath)
 
-                val node = loadServerNode(serverId)
+                val node = loadServerNode(currentServerId)
                 if (node == null) {
                     handleFatalStop("Сервер не найден в локальной базе")
                     return
@@ -318,6 +342,53 @@ class BlueGuardVpnService : VpnService() {
                                     title = "BlueGuardVPN · ${node.countryName}",
                                     text = "Переподключение..."
                                 )
+                                stopAllEngines()
+                                val delayMs = ReconnectPolicy.nextReconnectDelayMs(
+                                    pausedForPayment,
+                                    userDisconnectRequested
+                                ) ?: break
+                                delay(delayMs)
+                            }
+
+                            MonitorOutcome.DEGRADED_FAILOVER -> {
+                                if (!ReconnectPolicy.shouldAutoReconnect(pausedForPayment, userDisconnectRequested)) {
+                                    continue
+                                }
+                                failedServerIds.add(currentServerId)
+                                val nextNode = pickFailoverServer(currentServerId, node.protocol)
+                                if (nextNode != null) {
+                                    VpnDiagnostics.log(
+                                        this,
+                                        "FAILOVER",
+                                        "Switching degraded server ${node.name} -> ${nextNode.name}"
+                                    )
+                                    currentServerId = nextNode.id
+                                    activeServerId = nextNode.id
+                                    persistActiveServerId(nextNode.id)
+                                    autoDirectDnsForSession = false
+                                    VpnRuntimeState.setReconnecting(
+                                        nextNode,
+                                        "Слабая связь — переключение на ${nextNode.countryName}..."
+                                    )
+                                    updateNotification(
+                                        title = "BlueGuardVPN · ${nextNode.countryName}",
+                                        text = "Переключение на резервный сервер..."
+                                    )
+                                } else {
+                                    VpnDiagnostics.log(
+                                        this,
+                                        "FAILOVER",
+                                        "No untried alternate server available — clean 3s reconnect to ${node.name}"
+                                    )
+                                    VpnRuntimeState.setReconnecting(
+                                        node,
+                                        "Связь деградировала — переподключение..."
+                                    )
+                                    updateNotification(
+                                        title = "BlueGuardVPN · ${node.countryName}",
+                                        text = "Переподключение..."
+                                    )
+                                }
                                 stopAllEngines()
                                 val delayMs = ReconnectPolicy.nextReconnectDelayMs(
                                     pausedForPayment,
@@ -636,7 +707,13 @@ class BlueGuardVpnService : VpnService() {
         var pausedForPaymentPkg: String? = null
         var lastStatsAt = SystemClock.elapsedRealtime()
         var lastDiagAt = lastStatsAt
+        var stallStartedAt = 0L
+        var healthySinceCleared = false
         var lastNotifText = "Защищено · ↑ 0 Б/с  ↓ 0 Б/с"
+        consecutiveProbeFailures.set(0)
+        degradationProbeRunning.set(false)
+        failoverPending.set(false)
+        lastDegradationProbeAt.set(0L)
         val powerManager = getSystemService(POWER_SERVICE) as? android.os.PowerManager
 
         // Real non-blocking end-to-end HTTP 204 health check via local SOCKS5 proxy
@@ -651,7 +728,9 @@ class BlueGuardVpnService : VpnService() {
                     return@launch
                 }
                 VpnDiagnostics.log(this@BlueGuardVpnService, "PROBE", probe.summary)
-                if (!probe.ok) {
+                if (probe.ok) {
+                    consecutiveProbeFailures.set(0)
+                } else {
                     if (!usedDirectDns && !autoDirectDnsForSession) {
                         autoDirectDnsForSession = true
                         autoDnsFallbackPending.set(true)
@@ -665,6 +744,8 @@ class BlueGuardVpnService : VpnService() {
                             text = "Переключение DNS на прямой защищённый DoH..."
                         )
                     } else {
+                        consecutiveProbeFailures.incrementAndGet()
+                        lastDegradationProbeAt.set(SystemClock.elapsedRealtime())
                         updateNotification(
                             title = "BlueGuardVPN · ${node.countryName} (слабый отклик)",
                             text = probe.summary.take(120)
@@ -735,6 +816,10 @@ class BlueGuardVpnService : VpnService() {
                 return MonitorOutcome.NETWORK_CHANGED
             }
 
+            if (failoverPending.compareAndSet(true, false)) {
+                return MonitorOutcome.DEGRADED_FAILOVER
+            }
+
             val procAlive = if (node.protocol == ProtocolKind.OpenVpn) {
                 openVpnRunning
             } else {
@@ -769,6 +854,57 @@ class BlueGuardVpnService : VpnService() {
             lastRx = rxTotal
             lastCheckAt = now
             val hasTraffic = txBps > 0L || rxBps > 0L
+            if (screenOn && !pausedForPayment && !userDisconnectRequested && node.protocol != ProtocolKind.OpenVpn) {
+                if (rxBps > 0L) {
+                    stallStartedAt = 0L
+                    consecutiveProbeFailures.set(0)
+                    if (!healthySinceCleared && now - startedAt >= HEALTHY_RESET_MS) {
+                        healthySinceCleared = true
+                        failedServerIds.clear()
+                    }
+                } else {
+                    if (txBps > 0L && stallStartedAt == 0L) {
+                        stallStartedAt = now
+                    }
+                    val lastProbe = lastDegradationProbeAt.get()
+                    val stalledLongEnough = stallStartedAt > 0L && now - stallStartedAt >= STALL_THRESHOLD_MS
+                    val probeRetryDue = consecutiveProbeFailures.get() > 0 &&
+                        lastProbe > 0L &&
+                        now - lastProbe >= STALL_THRESHOLD_MS
+                    if (
+                        (stalledLongEnough || probeRetryDue) &&
+                        now - lastProbe >= STALL_THRESHOLD_MS &&
+                        degradationProbeRunning.compareAndSet(false, true)
+                    ) {
+                        lastDegradationProbeAt.set(now)
+                        val expectedProc = singBoxProcess
+                        serviceScope.launch {
+                            try {
+                                val probe = runSocksHealthCheck()
+                                if (
+                                    pausedForPayment ||
+                                    userDisconnectRequested ||
+                                    singBoxProcess !== expectedProc ||
+                                    expectedProc?.isAlive != true
+                                ) {
+                                    return@launch
+                                }
+                                VpnDiagnostics.log(this@BlueGuardVpnService, "DEGRAD_PROBE", probe.summary)
+                                if (probe.ok) {
+                                    consecutiveProbeFailures.set(0)
+                                } else {
+                                    val failures = consecutiveProbeFailures.incrementAndGet()
+                                    if (failures >= MAX_PROBE_FAILURES) {
+                                        failoverPending.set(true)
+                                    }
+                                }
+                            } finally {
+                                degradationProbeRunning.set(false)
+                            }
+                        }
+                    }
+                }
+            }
             val diagInterval = if (hasTraffic) DIAG_ACTIVE_INTERVAL_MS else DIAG_IDLE_INTERVAL_MS
             if (now - lastDiagAt >= diagInterval) {
                 lastDiagAt = now
@@ -904,10 +1040,6 @@ class BlueGuardVpnService : VpnService() {
             }
             if (!exited && proc.isAlive) {
                 proc.destroyForcibly()
-                try {
-                    proc.waitFor(PROCESS_STOP_WAIT_MS, TimeUnit.MILLISECONDS)
-                } catch (_: InterruptedException) {
-                }
             }
         } catch (_: Throwable) {
             try {
@@ -932,6 +1064,25 @@ class BlueGuardVpnService : VpnService() {
             if (raw.isBlank() || extractNativeError(raw) != null) return null
             val list = BlueGuardJson.decodeFromString<List<ServerNode>>(raw)
             list.firstOrNull { it.id == serverId }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun pickFailoverServer(currentId: String, currentProtocol: ProtocolKind): ServerNode? {
+        return try {
+            val raw = NativeBridge.listServersJson("", "")
+            if (raw.isBlank() || extractNativeError(raw) != null) return null
+            val list = BlueGuardJson.decodeFromString<List<ServerNode>>(raw)
+            list
+                .filter { it.id != currentId && it.id !in failedServerIds && it.protocol != ProtocolKind.OpenVpn }
+                .sortedWith(
+                    compareByDescending<ServerNode> { it.protocol == currentProtocol }
+                        .thenByDescending { it.mediaReady }
+                        .thenByDescending { it.isFavorite }
+                        .thenBy { it.pingMs ?: Int.MAX_VALUE }
+                )
+                .firstOrNull()
         } catch (_: Throwable) {
             null
         }
@@ -1391,7 +1542,10 @@ class BlueGuardVpnService : VpnService() {
         private const val SCREEN_OFF_POLL_INTERVAL_MS = 5000L
         private const val DIAG_ACTIVE_INTERVAL_MS = 10_000L
         private const val DIAG_IDLE_INTERVAL_MS = 60_000L
-        private const val PROCESS_STOP_WAIT_MS = 500L
+        private const val PROCESS_STOP_WAIT_MS = 150L
+        private const val STALL_THRESHOLD_MS = 5_000L
+        private const val HEALTHY_RESET_MS = 30_000L
+        private const val MAX_PROBE_FAILURES = 2
         private const val NETWORK_DEBOUNCE_MS = 1200L
         private const val NETWORK_LOST_DEBOUNCE_MS = 1500L
         private val IPV4_REGEX = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")

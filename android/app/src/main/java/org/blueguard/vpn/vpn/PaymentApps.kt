@@ -151,7 +151,7 @@ object PaymentApps {
 
     fun isAutoPauseEnabled(context: Context): Boolean {
         cachedAutoPauseEnabled?.let { return it }
-        val value = prefs(context).getBoolean(KEY_AUTO_PAUSE_ENABLED, true)
+        val value = prefs(context).getBoolean(KEY_AUTO_PAUSE_ENABLED, false)
         cachedAutoPauseEnabled = value
         return value
     }

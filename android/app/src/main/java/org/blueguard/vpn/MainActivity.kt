@@ -210,6 +210,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.setUiForeground(true)
+    }
+
+    override fun onStop() {
+        viewModel.setUiForeground(false)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         viewModel.onResumeCheckInstallPermission(applicationContext)

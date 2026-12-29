@@ -2,6 +2,9 @@ import Combine
 import Foundation
 import NetworkExtension
 import os
+#if canImport(UIKit)
+import UIKit
+#endif
 
 @MainActor
 final class VpnManager: ObservableObject {
@@ -20,7 +23,10 @@ final class VpnManager: ObservableObject {
     private let defaults: UserDefaults?
     private var manager: NETunnelProviderManager?
     private var statusObserver: NSObjectProtocol?
+    private var didEnterBackgroundObserver: NSObjectProtocol?
+    private var willEnterForegroundObserver: NSObjectProtocol?
     private var telemetryTimer: Timer?
+    private var isAppInForeground = true
     private var reconnectWorkItem: DispatchWorkItem?
     private var manualDisconnect = false
     private var reconnectAttempts = 0
@@ -39,7 +45,7 @@ final class VpnManager: ObservableObject {
     }
 
     var currentVersionName: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.4"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3.7"
     }
 
     var currentVersionCode: UInt32 {
@@ -47,7 +53,7 @@ final class VpnManager: ObservableObject {
            let parsed = UInt32(raw) {
             return parsed
         }
-        return 20
+        return 23
     }
 
     var versionJsonURL: String {
@@ -70,11 +76,18 @@ final class VpnManager: ObservableObject {
         loadPersistedState()
         refreshTelemetry()
         observeStatusChanges()
+        observeAppLifecycle()
     }
 
     deinit {
         if let statusObserver {
             NotificationCenter.default.removeObserver(statusObserver)
+        }
+        if let didEnterBackgroundObserver {
+            NotificationCenter.default.removeObserver(didEnterBackgroundObserver)
+        }
+        if let willEnterForegroundObserver {
+            NotificationCenter.default.removeObserver(willEnterForegroundObserver)
         }
         telemetryTimer?.invalidate()
         reconnectWorkItem?.cancel()
@@ -235,6 +248,9 @@ final class VpnManager: ObservableObject {
     }
 
     func checkForUpdates(manual: Bool) async {
+        if !manual && connectionState.isConnected {
+            return
+        }
         guard !isCheckingUpdates else { return }
         isCheckingUpdates = true
         if manual {
@@ -502,11 +518,46 @@ final class VpnManager: ObservableObject {
         reconnectWorkItem = nil
     }
 
-    private func startTelemetryTimer() {
-        telemetryTimer?.invalidate()
-        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+    private func observeAppLifecycle() {
+        #if canImport(UIKit)
+        didEnterBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshTelemetry()
+                guard let self else { return }
+                self.isAppInForeground = false
+                self.stopTelemetryTimer()
+            }
+        }
+        willEnterForegroundObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isAppInForeground = true
+                self.refreshTelemetry()
+                self.startTelemetryTimer()
+            }
+        }
+        #endif
+    }
+
+    private func stopTelemetryTimer() {
+        telemetryTimer?.invalidate()
+        telemetryTimer = nil
+    }
+
+    private func startTelemetryTimer() {
+        guard isAppInForeground else { return }
+        stopTelemetryTimer()
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isAppInForeground else { return }
+                self.refreshTelemetry()
             }
         }
     }
