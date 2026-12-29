@@ -200,7 +200,10 @@ impl BlueGuardEngine {
     pub fn select_failover_server(&self) -> Result<Option<ServerNode>, CoreError> {
         let current_id = self.tunnel.active_server_id();
         let candidates = self.db.list_servers(None, None)?;
-        Ok(select_next_failover_node(&candidates, current_id.as_deref()))
+        Ok(select_next_failover_node(
+            &candidates,
+            current_id.as_deref(),
+        ))
     }
 
     pub fn import_config(&self, raw: &str) -> Result<Vec<ServerNode>, CoreError> {

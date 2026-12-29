@@ -640,7 +640,10 @@ fn extract_min_answer_ttl_secs(dns_response: &[u8]) -> Option<u64> {
             dns_response[after_name + 8],
             dns_response[after_name + 9],
         ]));
-        let Some(next_idx) = after_name.checked_add(10).and_then(|v| v.checked_add(rdlen)) else {
+        let Some(next_idx) = after_name
+            .checked_add(10)
+            .and_then(|v| v.checked_add(rdlen))
+        else {
             break;
         };
         if next_idx > dns_response.len() {
@@ -973,6 +976,7 @@ mod tests {
         pkt.push(0);
         pkt.extend_from_slice(&1u16.to_be_bytes()); // A
         pkt.extend_from_slice(&1u16.to_be_bytes()); // IN
+
         // Answer RR pointing to question name at offset 12
         pkt.extend_from_slice(&[0xC0, 0x0C]);
         pkt.extend_from_slice(&1u16.to_be_bytes()); // A

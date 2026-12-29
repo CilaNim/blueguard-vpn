@@ -3095,8 +3095,14 @@ mod tests {
         assert_eq!(classify_ip_packet_priority(&bulk_pkt), QosPriority::Normal);
         assert_eq!(classify_ip_packet_priority(&dns_pkt), QosPriority::High);
         assert_eq!(classify_ip_packet_priority(&syn_pkt), QosPriority::High);
-        assert_eq!(classify_ip_packet_priority(&pure_ack_pkt), QosPriority::High);
-        assert_eq!(classify_ip_packet_priority(&tls_hello_pkt), QosPriority::High);
+        assert_eq!(
+            classify_ip_packet_priority(&pure_ack_pkt),
+            QosPriority::High
+        );
+        assert_eq!(
+            classify_ip_packet_priority(&tls_hello_pkt),
+            QosPriority::High
+        );
 
         let mut slab = PacketSlab::new(SLAB_CAPACITY);
         let mut queue: QosTxQueue<(&str, SlabPacket)> = QosTxQueue::new(8, 2);
@@ -3130,7 +3136,10 @@ mod tests {
             slab.release(sp.slot);
         }
 
-        assert_eq!(drained, vec!["dns", "syn", "ack", "tls", "bulk-2", "bulk-3"]);
+        assert_eq!(
+            drained,
+            vec!["dns", "syn", "ack", "tls", "bulk-2", "bulk-3"]
+        );
         assert_eq!(slab.available(), SLAB_CAPACITY);
     }
 
